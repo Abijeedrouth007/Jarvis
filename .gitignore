@@ -1,0 +1,19 @@
+# Secrets
+.env
+credentials.json
+token.json
+
+# Local assistant memory, trace logs & deep research briefs
+data/
+logs/
+memory.json
+memory.db*
+trace.jsonl
+test_errors.log
+research/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/

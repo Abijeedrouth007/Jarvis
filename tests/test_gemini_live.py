@@ -1,0 +1,299 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from PIL import Image
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from google.genai import types
+
+from jarvis.channels import gemini_live
+from jarvis.channels.gemini_live import (
+    BLOCKING_TOOLS,
+    LiveAudioBridge,
+    LiveSessionRunner,
+    ScreenWatchController,
+    build_gemini_tool_declarations,
+    build_live_connect_config,
+)
+from jarvis.core.memory import JarvisMemory
+from jarvis.core.tools import create_client_tools
+from jarvis.core.trace import TraceLogger
+from jarvis.pc import vision_tools
+from voice_assistant import resolve_backend
+from jarvis.channels.wake_word import InactivityWatchdog
+
+
+class TestGeminiLiveConfigAndIsolation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.mem_path = Path(self.tmp_dir.name) / "memory.db"
+        self.trace_path = Path(self.tmp_dir.name) / "trace.jsonl"
+        self.memory = JarvisMemory(self.mem_path)
+        self.trace = TraceLogger(self.trace_path)
+
+    def tearDown(self) -> None:
+        self.memory.close()
+        self.tmp_dir.cleanup()
+
+    def test_live_connect_config_compression_resumption_resolution_blocking_and_no_thinking_level(self) -> None:
+        all_tools = create_client_tools(self.memory, trace_logger=self.trace, dry_run=True, mode="all", text_mode=True)
+        try:
+            cfg = build_live_connect_config(
+                system_prompt="You are Jarvis.",
+                client_tools=all_tools,
+                voice_name="Charon",
+                resumption_handle="handle_123",
+            )
+            self.assertEqual(cfg.response_modalities, ["AUDIO"])
+            self.assertEqual(cfg.media_resolution, types.MediaResolution.MEDIA_RESOLUTION_LOW)
+            self.assertIsNotNone(cfg.context_window_compression)
+            self.assertIsNotNone(cfg.context_window_compression.sliding_window)
+            self.assertIsNotNone(cfg.session_resumption)
+            self.assertEqual(cfg.session_resumption.handle, "handle_123")
+            self.assertIsNotNone(cfg.input_audio_transcription)
+            self.assertIsNotNone(cfg.output_audio_transcription)
+            self.assertEqual(
+                cfg.speech_config.voice_config.prebuilt_voice_config.voice_name,
+                "Charon",
+            )
+            # Critical gemini-4-live safeguard: thinking_config / thinking_level must be omitted
+            self.assertIsNone(cfg.thinking_config)
+
+            decls = {d.name: d for d in cfg.tools[0].function_declarations}
+            self.assertEqual(len(decls), 21)
+            self.assertIn("screen_cursor", BLOCKING_TOOLS)
+            self.assertIn("screen_cursor", decls)
+            self.assertEqual(decls["screen_cursor"].behavior, types.Behavior.BLOCKING)
+            sc_props = set(decls["screen_cursor"].parameters.properties.keys())
+            self.assertEqual(sc_props, {"target", "action", "confirm"})
+            for gated_name in BLOCKING_TOOLS:
+                self.assertIn(gated_name, decls)
+                self.assertEqual(decls[gated_name].behavior, types.Behavior.BLOCKING)
+        finally:
+            all_tools.stop()
+
+    def test_pattern_a_mode_isolation_in_gemini_tool_declarations(self) -> None:
+        daily_tools = create_client_tools(self.memory, dry_run=True, mode="daily", text_mode=True)
+        pc_tools = create_client_tools(self.memory, dry_run=True, mode="pc", text_mode=True)
+        try:
+            daily_names = {d.name for d in build_gemini_tool_declarations(daily_tools)}
+            pc_names = {d.name for d in build_gemini_tool_declarations(pc_tools)}
+
+            self.assertEqual(len(daily_names), 14)
+            self.assertEqual(len(pc_names), 9)
+            for pc_only in (
+                "open_app",
+                "open_folder",
+                "open_website",
+                "pc_control",
+                "read_clipboard",
+                "ask_screen",
+                "screen_cursor",
+            ):
+                self.assertNotIn(pc_only, daily_names)
+                self.assertIn(pc_only, pc_names)
+            for daily_only in ("save_note", "add_task", "delete_calendar_event", "web_search"):
+                self.assertNotIn(daily_only, pc_names)
+                self.assertIn(daily_only, daily_names)
+        finally:
+            daily_tools.stop()
+            pc_tools.stop()
+
+    def test_resolve_backend_defaults_safely_to_elevenlabs_and_respects_env(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(resolve_backend(None), "elevenlabs")
+            self.assertEqual(resolve_backend("live"), "live")
+        with patch.dict(os.environ, {"JARVIS_BACKEND": "live"}, clear=True):
+            self.assertEqual(resolve_backend(None), "live")
+            self.assertEqual(resolve_backend("elevenlabs"), "elevenlabs")
+
+
+class TestGeminiLiveRuntimeBehavior(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.mem_path = Path(self.tmp_dir.name) / "memory.db"
+        self.trace_path = Path(self.tmp_dir.name) / "trace.jsonl"
+        self.memory = JarvisMemory(self.mem_path)
+        self.trace = TraceLogger(self.trace_path)
+        self.tools = create_client_tools(self.memory, trace_logger=self.trace, dry_run=True, mode="all", text_mode=True)
+
+    def tearDown(self) -> None:
+        self.tools.stop()
+        self.memory.close()
+        self.tmp_dir.cleanup()
+
+    def test_barge_in_flushes_audio_playback_queue(self) -> None:
+        bridge = LiveAudioBridge()
+        bridge.enqueue_output(b"\x01\x02" * 100)
+        bridge.enqueue_output(b"\x03\x04" * 100)
+        runner = LiveSessionRunner(client_tools=self.tools, audio_bridge=bridge, trace_logger=self.trace)
+        fake_session = MagicMock()
+
+        msg = SimpleNamespace(
+            session_resumption_update=None,
+            server_content=SimpleNamespace(
+                interrupted=True,
+                input_transcription=None,
+                output_transcription=None,
+                model_turn=None,
+            ),
+            tool_call=None,
+        )
+        asyncio.run(runner.process_server_message(fake_session, msg))
+        self.assertTrue(bridge.output_queue.empty())
+
+    def test_tool_call_pending_gates_realtime_audio_and_video_and_resets_in_finally(self) -> None:
+        bridge = LiveAudioBridge()
+        watch = ScreenWatchController(initial_enabled=True, timeout_secs=90.0)
+        runner = LiveSessionRunner(
+            client_tools=self.tools,
+            audio_bridge=bridge,
+            screen_watch=watch,
+            frame_capturer=lambda: (b"\xff\xd8\xff\xd9", "image/jpeg"),
+        )
+        fake_session = SimpleNamespace(
+            send_realtime_input=AsyncMock(),
+            send_tool_response=AsyncMock(),
+        )
+
+        observed_audio_gated: list[bool] = []
+        observed_video_gated: list[bool] = []
+
+        orig_handle = self.tools.handle
+
+        async def slow_handle(name: str, params: dict) -> str:
+            # While tool is executing, realtime audio and video MUST be gated (return False)
+            observed_audio_gated.append(await runner.send_audio_chunk(fake_session, b"\x00\x01" * 10))
+            observed_video_gated.append(await runner.send_screen_frame(fake_session))
+            return await orig_handle(name, params)
+
+        self.tools.handle = slow_handle  # type: ignore[method-assign]
+
+        tool_call = SimpleNamespace(
+            function_calls=[SimpleNamespace(id="tc_1", name="get_current_time", args={})]
+        )
+        responses = asyncio.run(runner.handle_tool_call(fake_session, tool_call))
+        self.assertEqual(len(responses), 1)
+        self.assertEqual(observed_audio_gated, [False])
+        self.assertEqual(observed_video_gated, [False])
+        fake_session.send_realtime_input.assert_not_awaited()
+        fake_session.send_tool_response.assert_awaited_once()
+        # Flag must be reset after tool call completes
+        self.assertFalse(runner.tool_call_pending)
+        self.assertTrue(asyncio.run(runner.send_audio_chunk(fake_session, b"\x00\x01" * 10)))
+
+        # Also verify finally resets flag even if send_tool_response raises
+        fake_session.send_tool_response = AsyncMock(side_effect=RuntimeError("ws boom"))
+        with self.assertRaises(RuntimeError):
+            asyncio.run(runner.handle_tool_call(fake_session, tool_call))
+        self.assertFalse(runner.tool_call_pending)
+
+    def test_trigger_only_screen_watch_toggle_and_90s_auto_off(self) -> None:
+        now = [100.0]
+        watch = ScreenWatchController(initial_enabled=False, timeout_secs=90.0, clock=lambda: now[0])
+        self.assertFalse(watch.is_active())
+
+        self.assertEqual(watch.handle_transcript("Hey Jarvis, watch my screen"), "started")
+        self.assertTrue(watch.is_active())
+
+        now[0] = 189.0
+        self.assertTrue(watch.is_active())
+
+        # Auto-off at 90s
+        now[0] = 190.1
+        self.assertFalse(watch.is_active())
+
+        # Explicit stop phrase
+        watch.handle_transcript("watch my screen")
+        self.assertTrue(watch.is_active())
+        self.assertEqual(watch.handle_transcript("stop watching"), "stopped")
+        self.assertFalse(watch.is_active())
+
+    def test_jpeg_frame_resizing_and_vision_error_trace_logging(self) -> None:
+        # Build a 1920x1080 RGB test image in memory and verify resize_image_to_jpeg bounds it to <=768x768
+        img = Image.new("RGB", (1920, 1080), color=(40, 80, 120))
+        raw_buf = io.BytesIO()
+        img.save(raw_buf, format="PNG")
+        jpeg_bytes = vision_tools.resize_image_to_jpeg(raw_buf.getvalue(), max_dim=768, quality=70)
+
+        self.assertTrue(jpeg_bytes.startswith(b"\xff\xd8"))
+        self.assertTrue(jpeg_bytes.endswith(b"\xff\xd9"))
+        with Image.open(io.BytesIO(jpeg_bytes)) as resized:
+            self.assertLessEqual(resized.width, 768)
+            self.assertLessEqual(resized.height, 768)
+
+        # Verify ask_screen logs exact API errors to trace.jsonl
+        res = vision_tools.ask_screen(
+            question="What is on my screen?",
+            screen_capturer=lambda: jpeg_bytes,
+            gemini_caller=lambda _parts: (_ for _ in ()).throw(RuntimeError("HTTP 503 overloaded")),
+            dry_run=False,
+            trace_logger=self.trace,
+        )
+        self.assertIn("503 overloaded", res)
+        lines = [json.loads(line) for line in self.trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        vision_errors = [entry for entry in lines if entry.get("event") == "vision_error"]
+        self.assertEqual(len(vision_errors), 1)
+        self.assertIn("503 overloaded", vision_errors[0]["error"])
+
+    def test_live_session_runner_watchdog_and_sleep_phrase_callback(self) -> None:
+        bridge = LiveAudioBridge()
+        wd = InactivityWatchdog(timeout=45.0)
+        sleep_hits: list[str] = []
+        runner = LiveSessionRunner(
+            client_tools=self.tools,
+            audio_bridge=bridge,
+            trace_logger=self.trace,
+            watchdog=wd,
+            sleep_callback=sleep_hits.append,
+        )
+        fake_session = SimpleNamespace(
+            send_realtime_input=AsyncMock(),
+            send_tool_response=AsyncMock(),
+        )
+        msg = SimpleNamespace(
+            session_resumption_update=None,
+            server_content=SimpleNamespace(
+                interrupted=False,
+                input_transcription=SimpleNamespace(text="Jarvis, go to sleep"),
+                output_transcription=None,
+                model_turn=None,
+                turn_complete=True,
+            ),
+            tool_call=None,
+        )
+        asyncio.run(runner.process_server_message(fake_session, msg))
+        self.assertEqual(sleep_hits, ["Jarvis, go to sleep"])
+
+        # Verify handle_tool_call pauses and resumes watchdog cleanly
+        paused_during_tool: list[bool] = []
+        orig_handle = self.tools.handle
+
+        async def spy_handle(name: str, params: dict) -> str:
+            paused_during_tool.append(wd.is_paused)
+            return await orig_handle(name, params)
+
+        self.tools.handle = spy_handle  # type: ignore[method-assign]
+        tool_call = SimpleNamespace(
+            function_calls=[SimpleNamespace(id="tc_wd", name="get_current_time", args={})]
+        )
+        asyncio.run(runner.handle_tool_call(fake_session, tool_call))
+        self.assertEqual(paused_during_tool, [True])
+        self.assertFalse(wd.is_paused)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="jarvis-token" content="__JARVIS_TOKEN__" />
+  <title>J.A.R.V.I.S. Control Panel</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --surface: #0f172a;
+      --surface-2: #162036;
+      --border: rgba(56, 189, 248, 0.18);
+      --border-strong: rgba(56, 189, 248, 0.45);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --cyan-glow: rgba(56, 189, 248, 0.25);
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --radius: 14px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top center, #0d1b33 0%, var(--bg) 60%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 20px 18px 28px;
+      display: flex;
+      justify-content: center;
+    }
+
+    .shell {
+      width: 100%;
+      max-width: 480px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Header & Core Orb */
+    .header {
+      background: linear-gradient(145deg, rgba(15, 23, 42, 0.92), rgba(22, 32, 54, 0.85));
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+
+    .orb {
+      width: 54px;
+      height: 54px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: grid;
+      place-items: center;
+      background: radial-gradient(circle, rgba(56, 189, 248, 0.28), rgba(15, 23, 42, 0.9));
+      border: 2px solid var(--muted);
+      transition: all 0.25s ease;
+    }
+
+    .orb::after {
+      content: "";
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--muted);
+      transition: all 0.25s ease;
+    }
+
+    .orb.active {
+      border-color: var(--cyan);
+      box-shadow: 0 0 22px var(--cyan-glow), inset 0 0 12px var(--cyan-glow);
+      animation: pulse 2s infinite ease-in-out;
+    }
+
+    .orb.active::after {
+      background: var(--cyan);
+      box-shadow: 0 0 12px var(--cyan);
+    }
+
+    .orb.standby {
+      border-color: var(--amber);
+      box-shadow: 0 0 16px rgba(245, 158, 11, 0.25);
+    }
+
+    .orb.standby::after {
+      background: var(--amber);
+    }
+
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.05); }
+    }
+
+    .title-block { flex: 1; min-width: 0; }
+    .title-block h1 {
+      font-size: 1.15rem;
+      letter-spacing: 0.14em;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .status-line {
+      margin-top: 4px;
+      font-size: 0.86rem;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.14);
+      color: var(--muted);
+    }
+    .pill.online { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+    .pill.active { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
+    .pill.warn { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+
+    /* Cards */
+    .card {
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px;
+    }
+
+    .card-title {
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      color: var(--muted);
+      margin-bottom: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    /* Action Buttons */
+    .btn-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 13px 12px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 3px;
+      transition: transform 0.12s ease, border-color 0.2s ease, background 0.2s ease;
+    }
+
+    button:hover:not(:disabled) {
+      border-color: var(--border-strong);
+      background: #1d2b47;
+      transform: translateY(-1px);
+    }
+
+    button:active:not(:disabled) { transform: translateY(0); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    button .sub {
+      font-size: 0.74rem;
+      font-weight: 400;
+      color: var(--muted);
+    }
+
+    button.primary {
+      background: linear-gradient(135deg, rgba(14, 165, 233, 0.28), rgba(56, 189, 248, 0.12));
+      border-color: rgba(56, 189, 248, 0.48);
+    }
+
+    button.running {
+      border-color: var(--green);
+      box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.35);
+      background: rgba(34, 197, 94, 0.14);
+    }
+
+    button.danger {
+      background: rgba(239, 68, 68, 0.12);
+      border-color: rgba(239, 68, 68, 0.35);
+      color: #fca5a5;
+    }
+    button.danger:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.22);
+      border-color: rgba(239, 68, 68, 0.6);
+    }
+
+    .row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .inline-btn {
+      flex-direction: row;
+      align-items: center;
+      justify-content: center;
+      padding: 9px 14px;
+      font-size: 0.84rem;
+    }
+
+    /* Segmented Controls */
+    .seg-group {
+      display: flex;
+      background: rgba(7, 11, 20, 0.7);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 4px;
+    }
+
+    .seg-btn {
+      flex: 1;
+      flex-direction: row;
+      justify-content: center;
+      align-items: center;
+      padding: 7px 10px;
+      font-size: 0.8rem;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 7px;
+    }
+
+    .seg-btn.selected {
+      background: rgba(56, 189, 248, 0.2);
+      color: #e0f2fe;
+    }
+
+    .settings-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    /* Toast */
+    .toast {
+      min-height: 22px;
+      font-size: 0.82rem;
+      color: #7dd3fc;
+      padding: 0 4px;
+    }
+    .toast.error { color: #fca5a5; }
+
+    /* Logs */
+    .log-box {
+      background: #050811;
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      border-radius: 10px;
+      padding: 10px;
+      height: 150px;
+      overflow-y: auto;
+      font-family: Consolas, "Cascadia Code", monospace;
+      font-size: 0.74rem;
+      line-height: 1.45;
+      color: #cbd5e1;
+    }
+    .log-line { white-space: pre-wrap; word-break: break-word; }
+    .log-ts { color: #64748b; }
+    .log-src { color: #38bdf8; }
+
+    .footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.75rem;
+      color: var(--muted);
+      padding: 0 4px;
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <section class="header">
+      <div id="orb" class="orb"></div>
+      <div class="title-block">
+        <h1>J.A.R.V.I.S.</h1>
+        <div class="status-line">
+          <span id="voiceBadge" class="pill">Idle</span>
+          <span id="tgBadge" class="pill">Telegram Off</span>
+        </div>
+      </div>
+    </section>
+
+    <div id="toast" class="toast"></div>
+
+    <section class="card">
+      <div class="card-title">
+        <span>Activate Jarvis</span>
+        <span id="voiceUptime"></span>
+      </div>
+      <div class="btn-grid">
+        <button id="btnVoiceLive" class="primary" onclick="sendAction('start_voice_live')">
+          <span>🎙️ Voice (Live)</span>
+          <span class="sub">Gemini Live audio</span>
+        </button>
+        <button id="btnVoice11" onclick="sendAction('start_voice_elevenlabs')">
+          <span>🔊 Voice (11Labs)</span>
+          <span class="sub">ElevenLabs agent</span>
+        </button>
+        <button id="btnWake" onclick="sendAction('start_wake')">
+          <span>👂 Wake Standby</span>
+          <span class="sub" id="wakeSub">Say "Hey Jarvis"</span>
+        </button>
+        <button id="btnStopVoice" class="danger" onclick="sendAction('stop_voice')">
+          <span>⏹️ Stop Voice</span>
+          <span class="sub">Return to idle</span>
+        </button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">
+        <span>Telegram Remote Bridge</span>
+        <span id="tgUptime"></span>
+      </div>
+      <div class="row-between">
+        <div style="font-size:0.84rem; color:var(--muted);" id="tgHint">
+          Use /start in Telegram to control Jarvis from your phone.
+        </div>
+        <button id="btnTelegramToggle" class="inline-btn" onclick="toggleTelegram()">
+          Start
+        </button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title"><span>Quick Settings</span></div>
+      <div class="settings-grid">
+        <div class="setting-row">
+          <span>Voice Backend</span>
+          <div class="seg-group" style="width:210px;">
+            <button class="seg-btn" data-backend="live" onclick="setBackend('live')">Gemini Live</button>
+            <button class="seg-btn" data-backend="elevenlabs" onclick="setBackend('elevenlabs')">ElevenLabs</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span>Tool Mode</span>
+          <div class="seg-group" style="width:210px;">
+            <button class="seg-btn" data-mode="all" onclick="setMode('all')">All</button>
+            <button class="seg-btn" data-mode="daily" onclick="setMode('daily')">Daily</button>
+            <button class="seg-btn" data-mode="pc" onclick="setMode('pc')">PC</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span>PC Control Safety</span>
+          <div class="seg-group" style="width:210px;">
+            <button class="seg-btn" data-dry="true" onclick="setDryRun(true)">Dry-Run</button>
+            <button class="seg-btn" data-dry="false" onclick="setDryRun(false)">Live</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">
+        <span>Activity Log</span>
+        <button class="inline-btn danger" style="padding:4px 10px; font-size:0.74rem;" onclick="sendAction('stop_all')">
+          Stop All
+        </button>
+      </div>
+      <div id="logBox" class="log-box"></div>
+    </section>
+
+    <div class="footer">
+      <span>Localhost Control • No IDE needed</span>
+      <span id="launcherUptime"></span>
+    </div>
+  </main>
+
+  <script>
+    const TOKEN = document.querySelector('meta[name="jarvis-token"]').getAttribute('content');
+    let currentStatus = null;
+
+    function fmtUptime(secs) {
+      if (!secs || secs <= 0) return "";
+      const s = Math.floor(secs);
+      if (s < 60) return `${s}s`;
+      const m = Math.floor(s / 60);
+      if (m < 60) return `${m}m ${s % 60}s`;
+      const h = Math.floor(m / 60);
+      return `${h}h ${m % 60}m`;
+    }
+
+    function showToast(msg, isError = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg || "";
+      el.className = isError ? "toast error" : "toast";
+    }
+
+    async function sendAction(action, extra = {}) {
+      try {
+        const res = await fetch("/api/action", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Jarvis-Token": TOKEN,
+          },
+          body: JSON.stringify({ action, ...extra }),
+        });
+        const data = await res.json();
+        showToast(data.message, !data.ok);
+        if (data.status) renderStatus(data.status);
+        refreshLogs();
+      } catch (err) {
+        showToast("Launcher unreachable: " + err.message, true);
+      }
+    }
+
+    function toggleTelegram() {
+      const running = currentStatus && currentStatus.telegram && currentStatus.telegram.running;
+      sendAction(running ? "stop_telegram" : "start_telegram");
+    }
+
+    function setBackend(backend) {
+      sendAction("set_config", { backend });
+    }
+
+    function setMode(mode) {
+      sendAction("set_config", { mode });
+    }
+
+    function setDryRun(dryRun) {
+      sendAction("set_config", { dry_run: dryRun });
+    }
+
+    function renderStatus(st) {
+      currentStatus = st;
+      const voice = st.voice || {};
+      const tg = st.telegram || {};
+      const cfg = st.config || {};
+      const ready = st.env_ready || {};
+
+      const orb = document.getElementById("orb");
+      const voiceBadge = document.getElementById("voiceBadge");
+      const tgBadge = document.getElementById("tgBadge");
+
+      if (voice.running) {
+        const isWake = (voice.profile || "").startsWith("wake_");
+        orb.className = isWake ? "orb standby" : "orb active";
+        voiceBadge.className = isWake ? "pill warn" : "pill active";
+        voiceBadge.textContent = voice.label || "Active";
+      } else {
+        orb.className = "orb";
+        voiceBadge.className = "pill";
+        voiceBadge.textContent = "Voice Idle";
+      }
+
+      if (tg.running) {
+        tgBadge.className = "pill online";
+        tgBadge.textContent = "Telegram Online";
+      } else {
+        tgBadge.className = "pill";
+        tgBadge.textContent = "Telegram Off";
+      }
+
+      document.getElementById("voiceUptime").textContent = voice.running ? fmtUptime(voice.uptime_secs) : "";
+      document.getElementById("tgUptime").textContent = tg.running ? fmtUptime(tg.uptime_secs) : "";
+      document.getElementById("launcherUptime").textContent = "Up " + fmtUptime(st.launcher_uptime_secs);
+
+      // Highlight active voice button
+      const isWakeActive = voice.running && (voice.profile || "").startsWith("wake_");
+      document.getElementById("btnVoiceLive").classList.toggle("running", voice.running && voice.profile === "voice_live");
+      document.getElementById("btnVoice11").classList.toggle("running", voice.running && voice.profile === "voice_elevenlabs");
+      document.getElementById("btnWake").classList.toggle("running", isWakeActive);
+
+      const selectedBackend = cfg.backend || "live";
+      document.getElementById("wakeSub").textContent =
+        selectedBackend === "elevenlabs" ? "Hey Jarvis (11Labs)" : "Hey Jarvis (Live)";
+
+      document.getElementById("btnVoiceLive").disabled = !ready.gemini_live;
+      document.getElementById("btnVoice11").disabled = !ready.elevenlabs;
+      document.getElementById("btnWake").disabled =
+        selectedBackend === "elevenlabs" ? !ready.elevenlabs : !ready.gemini_live;
+      document.getElementById("btnStopVoice").disabled = !voice.running;
+
+      const tgBtn = document.getElementById("btnTelegramToggle");
+      tgBtn.textContent = tg.running ? "Stop" : "Start";
+      tgBtn.classList.toggle("danger", Boolean(tg.running));
+      tgBtn.disabled = !ready.telegram && !tg.running;
+      if (!ready.telegram) {
+        document.getElementById("tgHint").textContent =
+          "Add TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_USER_IDS in .env to enable.";
+      } else {
+        document.getElementById("tgHint").textContent = tg.running
+          ? "Online — send /start in Telegram for activation buttons."
+          : "Stopped — click Start to listen for Telegram /start.";
+      }
+
+      // Segmented settings
+      document.querySelectorAll("[data-backend]").forEach((el) => {
+        el.classList.toggle("selected", el.getAttribute("data-backend") === selectedBackend);
+      });
+      document.querySelectorAll("[data-mode]").forEach((el) => {
+        el.classList.toggle("selected", el.getAttribute("data-mode") === cfg.mode);
+      });
+      document.querySelectorAll("[data-dry]").forEach((el) => {
+        el.classList.toggle("selected", (el.getAttribute("data-dry") === "true") === Boolean(cfg.dry_run));
+      });
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status", { headers: { "X-Jarvis-Token": TOKEN } });
+        if (!res.ok) return;
+        renderStatus(await res.json());
+      } catch (_) {}
+    }
+
+    async function refreshLogs() {
+      try {
+        const res = await fetch("/api/logs", { headers: { "X-Jarvis-Token": TOKEN } });
+        if (!res.ok) return;
+        const data = await res.json();
+        const box = document.getElementById("logBox");
+        const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 28;
+        box.innerHTML = "";
+        for (const item of (data.logs || [])) {
+          const div = document.createElement("div");
+          div.className = "log-line";
+          const ts = document.createElement("span");
+          ts.className = "log-ts";
+          ts.textContent = `[${item.ts}] `;
+          const src = document.createElement("span");
+          src.className = "log-src";
+          src.textContent = `${item.source}: `;
+          div.appendChild(ts);
+          div.appendChild(src);
+          div.appendChild(document.createTextNode(item.message));
+          box.appendChild(div);
+        }
+        if (atBottom) box.scrollTop = box.scrollHeight;
+      } catch (_) {}
+    }
+
+    refreshStatus();
+    refreshLogs();
+    setInterval(() => {
+      refreshStatus();
+      refreshLogs();
+    }, 2000);
+  </script>
+</body>
+</html>

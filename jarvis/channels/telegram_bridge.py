@@ -1,0 +1,1047 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+
+from dotenv import load_dotenv
+
+from jarvis.core.memory import JarvisMemory
+from jarvis.core.tools import VALID_MODES, create_client_tools
+from jarvis.core.trace import TraceLogger, is_dry_run_enabled
+from jarvis.pc import vision_tools
+from voice_assistant import (
+    MEMORY_PATH,
+    TRACE_PATH,
+    build_conversation_config,
+    parse_text_command,
+)
+
+# Win32 SetThreadExecutionState flags
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+MAX_VOICE_DURATION_SECS = 60
+MAX_VOICE_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_TELEGRAM_TEXT_CHARS = 3900
+DEFAULT_CONFIRM_TTL_SECS = 120.0
+
+
+def parse_allowed_user_ids(raw: str | None) -> frozenset[int]:
+    """Parse comma-separated Telegram numeric user IDs; fail closed (raise ValueError) if empty."""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError(
+            "TELEGRAM_ALLOWED_USER_IDS is not configured. "
+            "Refusing to start Telegram bridge without an explicit single-user allowlist."
+        )
+    ids: set[int] = set()
+    for part in text.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        try:
+            uid = int(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Invalid Telegram user ID in TELEGRAM_ALLOWED_USER_IDS: {cleaned!r}") from exc
+        if uid <= 0:
+            raise ValueError(f"Telegram user ID must be positive: {uid}")
+        ids.add(uid)
+    if not ids:
+        raise ValueError("TELEGRAM_ALLOWED_USER_IDS contains no valid numeric user IDs.")
+    return frozenset(ids)
+
+
+def is_authorized_user(user_id: int | None, allowed_ids: frozenset[int]) -> bool:
+    """Return True strictly when user_id is an integer present in allowed_ids."""
+    if user_id is None or not allowed_ids:
+        return False
+    return int(user_id) in allowed_ids
+
+
+def resolve_telegram_gemini_model() -> str:
+    """Resolve Gemini model for Telegram routing/STT: GEMINI_TELEGRAM_MODEL -> GEMINI_VISION_MODEL -> GEMINI_MODEL."""
+    explicit = (os.getenv("GEMINI_TELEGRAM_MODEL") or "").strip()
+    if explicit:
+        return explicit
+    return vision_tools._resolve_vision_model()
+
+
+def chunk_telegram_text(text: str, max_chars: int = MAX_TELEGRAM_TEXT_CHARS) -> list[str]:
+    """Split a plain-text reply cleanly under Telegram's 4096-char message limit."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ["(empty response)"]
+    limit = max(200, min(4000, int(max_chars)))
+    if len(cleaned) <= limit:
+        return [cleaned]
+
+    chunks: list[str] = []
+    remaining = cleaned
+    while len(remaining) > limit:
+        split_at = remaining.rfind("\n", 0, limit)
+        if split_at < limit // 2:
+            split_at = remaining.rfind(" ", 0, limit)
+        if split_at < limit // 2:
+            split_at = limit
+        chunks.append(remaining[:split_at].rstrip())
+        remaining = remaining[split_at:].lstrip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def _needs_confirmation_gate(output: str) -> bool:
+    lower = str(output or "").lower()
+    return "confirm=true" in lower
+
+
+_DISAMBIG_RE = re.compile(
+    r"I found multiple matches for '[^']+':\s*(.+?)\.\s*Which one should I use\?",
+    re.IGNORECASE,
+)
+
+
+def extract_disambiguation_options(output: str) -> list[str]:
+    """Parse quoted UIA/Vision disambiguation options from screen_cursor output."""
+    m = _DISAMBIG_RE.search(str(output or ""))
+    if not m:
+        return []
+    raw_list = m.group(1)
+    return [opt.strip() for opt in re.findall(r"'([^']+)'", raw_list) if opt.strip()][:5]
+
+
+def match_disambiguation_reply(reply_text: str, options: list[str]) -> str | None:
+    """Match a user's follow-up text (e.g. 'Search bar' or '2') to a unique disambiguation option."""
+    cleaned = " ".join(str(reply_text or "").strip().lower().split())
+    if not cleaned or not options:
+        return None
+    if cleaned.isdigit():
+        idx = int(cleaned) - 1
+        if 0 <= idx < len(options):
+            return options[idx]
+        return None
+    exact = [opt for opt in options if opt.lower() == cleaned]
+    if len(exact) == 1:
+        return exact[0]
+    substr = [opt for opt in options if cleaned in opt.lower()]
+    if len(substr) == 1:
+        return substr[0]
+    reply_tokens = set(re.findall(r"[a-z0-9]+", cleaned))
+    if reply_tokens:
+        token_hits = [
+            opt for opt in options if reply_tokens.issubset(set(re.findall(r"[a-z0-9]+", opt.lower())))
+        ]
+        if len(token_hits) == 1:
+            return token_hits[0]
+    return None
+
+
+@dataclass(frozen=True)
+class PendingDisambiguation:
+    token: str
+    user_id: int
+    action: str
+    confirm: bool
+    options: tuple[str, ...]
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class PendingConfirmation:
+    token: str
+    tool_name: str
+    params: dict[str, Any]
+    user_id: int
+    expires_at: float
+
+
+class PendingConfirmationStore:
+    """Single-use, user-bound, TTL-expiring store for Telegram [Approve]/[Reject] gates."""
+
+    def __init__(
+        self,
+        *,
+        ttl_secs: float = DEFAULT_CONFIRM_TTL_SECS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._ttl_secs = max(5.0, float(ttl_secs))
+        self._clock = clock or time.monotonic
+        self._pending: dict[str, PendingConfirmation] = {}
+
+    def _purge_expired(self) -> None:
+        now = self._clock()
+        expired = [tok for tok, item in self._pending.items() if now >= item.expires_at]
+        for tok in expired:
+            self._pending.pop(tok, None)
+
+    def create(self, *, tool_name: str, params: dict[str, Any], user_id: int) -> PendingConfirmation:
+        self._purge_expired()
+        token = secrets.token_urlsafe(8)
+        item = PendingConfirmation(
+            token=token,
+            tool_name=tool_name,
+            params=dict(params),
+            user_id=int(user_id),
+            expires_at=self._clock() + self._ttl_secs,
+        )
+        self._pending[token] = item
+        return item
+
+    def pop_valid(self, token: str, user_id: int) -> PendingConfirmation | None:
+        self._purge_expired()
+        item = self._pending.get(token)
+        if item is None:
+            return None
+        if item.user_id != int(user_id):
+            return None
+        self._pending.pop(token, None)
+        return item
+
+
+class WindowsWakeLock:
+    """Context manager using Win32 SetThreadExecutionState so Windows stays awake for Telegram polling."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        state_setter: Callable[[int], int] | None = None,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self._state_setter = state_setter
+        self._active = False
+
+    def _call_set_state(self, flags: int) -> int:
+        if self._state_setter is not None:
+            return int(self._state_setter(flags))
+        if sys.platform != "win32":
+            return 0
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+        kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+        return int(kernel32.SetThreadExecutionState(wintypes.DWORD(flags)))
+
+    def acquire(self) -> bool:
+        if not self.enabled or self._active:
+            return False
+        try:
+            self._call_set_state(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+            self._active = True
+            return True
+        except Exception:
+            return False
+
+    def release(self) -> bool:
+        if not self._active:
+            return False
+        try:
+            self._call_set_state(ES_CONTINUOUS)
+            return True
+        except Exception:
+            return False
+        finally:
+            self._active = False
+
+    def __enter__(self) -> "WindowsWakeLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+_TELEGRAM_GEMINI_FALLBACKS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+)
+
+
+def _telegram_model_chain(primary: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((primary, *_TELEGRAM_GEMINI_FALLBACKS)))
+
+
+def _is_retryable_gemini_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("429", "resource_exhausted", "503", "unavailable", "timeout", "overloaded"))
+
+
+def _format_gemini_error(exc: Exception) -> str:
+    msg = str(exc)
+    if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        return (
+            "Gemini free-tier quota is temporarily reached (429). "
+            "Direct $0 commands still work right now: 'pc status', 'list files in jarvis', "
+            "'schedule', 'weather in <city>', 'notes', 'deep work', 'wrap up', and 'play <song> on youtube music'."
+        )
+    if "503" in msg or "UNAVAILABLE" in msg:
+        return "Gemini is temporarily overloaded (503). Please try again in a moment, or use a direct command like 'pc status'."
+    return f"Could not reach Gemini right now ({msg[:140]}). Try a direct command like 'pc status' or 'notes'."
+
+
+def _transcribe_ogg_with_gemini_sync(audio_bytes: bytes, api_key: str, model: str) -> str:
+    """Synchronous Gemini transcription of a Telegram .ogg voice note (run via asyncio.to_thread)."""
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    last_exc: Exception | None = None
+    for idx, candidate in enumerate(_telegram_model_chain(model)):
+        try:
+            resp = client.models.generate_content(
+                model=candidate,
+                contents=[
+                    types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"),
+                    "Transcribe this spoken voice message accurately as plain text only. No commentary.",
+                ],
+            )
+            return str(getattr(resp, "text", "") or "").strip()
+        except Exception as exc:
+            last_exc = exc
+            if _is_retryable_gemini_error(exc) and idx < len(_telegram_model_chain(model)) - 1:
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return ""
+
+
+def _ask_gemini_router_sync(
+    user_text: str,
+    *,
+    system_prompt: str,
+    client_tools: Any,
+    api_key: str,
+    model: str,
+    history: list[tuple[str, str]] | None = None,
+) -> tuple[str | None, tuple[str, dict[str, Any]] | None]:
+    """Synchronous Gemini conversational responder / tool router (run via asyncio.to_thread).
+
+    Returns (reply_text, None) OR (None, (tool_name, tool_args)).
+    """
+    from google import genai
+    from google.genai import types
+    from jarvis.channels.gemini_live import build_gemini_tool_declarations
+
+    declarations = build_gemini_tool_declarations(client_tools, include_behavior=False)
+    client = genai.Client(api_key=api_key)
+    config = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        tools=[types.Tool(function_declarations=declarations)] if declarations else None,
+        temperature=0.2,
+        max_output_tokens=800,
+    )
+    contents: list[Any] = []
+    for role, msg_text in (history or [])[-6:]:
+        contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg_text)]))
+    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_text)]))
+
+    chain = _telegram_model_chain(model)
+    last_exc: Exception | None = None
+    resp = None
+    for idx, candidate in enumerate(chain):
+        try:
+            resp = client.models.generate_content(
+                model=candidate,
+                contents=contents,
+                config=config,
+            )
+            break
+        except Exception as exc:
+            last_exc = exc
+            if _is_retryable_gemini_error(exc) and idx < len(chain) - 1:
+                continue
+            raise
+    if resp is None:
+        assert last_exc is not None
+        raise last_exc
+    fn_calls = getattr(resp, "function_calls", None) or []
+    if fn_calls:
+        first = fn_calls[0]
+        name = str(getattr(first, "name", "") or "")
+        args = dict(getattr(first, "args", None) or {})
+        if name:
+            return None, (name, args)
+    text = str(getattr(resp, "text", "") or "").strip()
+    return text or "I didn't catch that. Try a specific command like 'pc status' or 'list files in jarvis'.", None
+
+
+def _call_local_launcher(
+    action: str,
+    *,
+    launcher_url: str | None = None,
+    launcher_token: str | None = None,
+    timeout: float = 3.0,
+) -> str:
+    """Trigger an action on the local Jarvis background launcher HTTP API."""
+    url = (launcher_url if launcher_url is not None else (os.getenv("JARVIS_LAUNCHER_URL") or "")).strip()
+    token = (launcher_token if launcher_token is not None else (os.getenv("JARVIS_LAUNCHER_TOKEN") or "")).strip()
+    if not url or not token:
+        return (
+            "Background launcher is not connected. "
+            "Start Jarvis using the Desktop shortcut or Windows auto-start launcher to activate voice remotely."
+        )
+    endpoint = f"{url.rstrip('/')}/api/action"
+    payload = json.dumps({"action": action}).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Jarvis-Token": token,
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return str(data.get("message") or "Done.")
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+            return str(body.get("message") or f"Launcher error (HTTP {exc.code}).")
+        except Exception:
+            return f"Launcher error (HTTP {exc.code})."
+    except Exception as exc:
+        return f"Could not reach local Jarvis launcher: {exc}"
+
+
+class TelegramJarvisBridge:
+    """Single-user authorized Telegram bridge reusing Jarvis memory, tools, fast_path, and confirmation gates."""
+
+    def __init__(
+        self,
+        *,
+        allowed_user_ids: frozenset[int],
+        memory: JarvisMemory,
+        client_tools: Any,
+        trace_logger: TraceLogger | None = None,
+        mode: str = "all",
+        dry_run: bool = False,
+        gemini_api_key: str | None = None,
+        gemini_model: str | None = None,
+        confirmations: PendingConfirmationStore | None = None,
+        voice_transcriber: Callable[[bytes], str] | None = None,
+        llm_router: Callable[[str], tuple[str | None, tuple[str, dict[str, Any]] | None]] | None = None,
+        launcher_action: Callable[[str], str] | None = None,
+    ) -> None:
+        if not allowed_user_ids:
+            raise ValueError("allowed_user_ids cannot be empty.")
+        self.allowed_user_ids = allowed_user_ids
+        self.memory = memory
+        self.client_tools = client_tools
+        self.trace_logger = trace_logger
+        self.mode = mode
+        self.dry_run = dry_run
+        self.gemini_api_key = (gemini_api_key if gemini_api_key is not None else (os.getenv("GEMINI_API_KEY") or "")).strip()
+        self.gemini_model = (gemini_model or resolve_telegram_gemini_model()).strip()
+        self.confirmations = confirmations or PendingConfirmationStore()
+        self._voice_transcriber = voice_transcriber
+        self._llm_router = llm_router
+        self._launcher_action = launcher_action
+        self._history: list[tuple[str, str]] = []
+        self._disambiguations_by_user: dict[int, PendingDisambiguation] = {}
+        self._disambiguations_by_token: dict[str, PendingDisambiguation] = {}
+
+    def _record_history(self, user_text: str, reply_text: str) -> None:
+        self._history.append(("user", user_text[:500]))
+        self._history.append(("model", reply_text[:500]))
+        if len(self._history) > 8:
+            self._history = self._history[-8:]
+
+    def _check_auth(self, user_id: int | None, context_label: str) -> bool:
+        if is_authorized_user(user_id, self.allowed_user_ids):
+            return True
+        if self.trace_logger is not None:
+            self.trace_logger.log(
+                "telegram_unauthorized",
+                user_id=user_id,
+                context=context_label,
+            )
+        return False
+
+    async def _send_plain(
+        self,
+        message: Any,
+        text: str,
+        *,
+        reply_markup: Any = None,
+    ) -> None:
+        chunks = chunk_telegram_text(text)
+        for idx, chunk in enumerate(chunks):
+            markup = reply_markup if idx == len(chunks) - 1 else None
+            await message.reply_text(chunk, parse_mode=None, reply_markup=markup)
+
+    def _build_confirm_keyboard(self, token: str) -> Any:
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("Approve", callback_data=f"cb:approve:{token}"),
+                    InlineKeyboardButton("Reject", callback_data=f"cb:reject:{token}"),
+                ]
+            ]
+        )
+
+    def _build_disambiguation_keyboard(self, token: str, options: tuple[str, ...]) -> Any:
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+        rows = [
+            [InlineKeyboardButton(opt[:48], callback_data=f"disamb:{token}:{idx}")]
+            for idx, opt in enumerate(options)
+        ]
+        return InlineKeyboardMarkup(rows)
+
+    def _store_disambiguation(
+        self,
+        *,
+        user_id: int,
+        action: str,
+        confirm: bool,
+        options: list[str],
+        ttl_secs: float = 90.0,
+    ) -> PendingDisambiguation:
+        prev = self._disambiguations_by_user.pop(user_id, None)
+        if prev is not None:
+            self._disambiguations_by_token.pop(prev.token, None)
+        token = secrets.token_urlsafe(9)
+        entry = PendingDisambiguation(
+            token=token,
+            user_id=user_id,
+            action=action,
+            confirm=confirm,
+            options=tuple(options),
+            expires_at=time.monotonic() + ttl_secs,
+        )
+        self._disambiguations_by_user[user_id] = entry
+        self._disambiguations_by_token[token] = entry
+        return entry
+
+    def _pop_disambiguation_by_token(self, token: str, user_id: int) -> PendingDisambiguation | None:
+        entry = self._disambiguations_by_token.pop(token, None)
+        if entry is None:
+            return None
+        if self._disambiguations_by_user.get(entry.user_id) is entry:
+            self._disambiguations_by_user.pop(entry.user_id, None)
+        if entry.user_id != user_id or time.monotonic() > entry.expires_at:
+            return None
+        return entry
+
+    def _resolve_pending_disambiguation_text(self, user_id: int, text: str) -> tuple[str, dict[str, Any]] | None:
+        entry = self._disambiguations_by_user.get(user_id)
+        if entry is None:
+            return None
+        if time.monotonic() > entry.expires_at:
+            self._disambiguations_by_user.pop(user_id, None)
+            self._disambiguations_by_token.pop(entry.token, None)
+            return None
+        chosen = match_disambiguation_reply(text, list(entry.options))
+        if chosen is None:
+            return None
+        self._disambiguations_by_user.pop(user_id, None)
+        self._disambiguations_by_token.pop(entry.token, None)
+        return "screen_cursor", {"target": chosen, "action": entry.action, "confirm": entry.confirm}
+
+    async def _execute_tool_for_user(
+        self,
+        *,
+        user_id: int,
+        tool_name: str,
+        params: dict[str, Any],
+    ) -> tuple[str, Any]:
+        """Run a Jarvis tool and return (plain_text, optional_inline_keyboard)."""
+        if not self.client_tools.is_registered(tool_name):
+            return f"Tool '{tool_name}' is not available in mode '{self.mode}'.", None
+
+        result = str(await self.client_tools.handle(tool_name, params))
+        if _needs_confirmation_gate(result):
+            pending = self.confirmations.create(
+                tool_name=tool_name,
+                params=params,
+                user_id=user_id,
+            )
+            return result, self._build_confirm_keyboard(pending.token)
+        if tool_name == "screen_cursor":
+            options = extract_disambiguation_options(result)
+            if options:
+                disamb = self._store_disambiguation(
+                    user_id=user_id,
+                    action=str(params.get("action") or "click"),
+                    confirm=bool(params.get("confirm", False)),
+                    options=options,
+                )
+                return result, self._build_disambiguation_keyboard(disamb.token, disamb.options)
+        return result, None
+
+    async def _route_and_respond(self, *, user_id: int, text: str) -> tuple[str, Any]:
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return "Send a command or question (e.g. 'pc status', 'list files in jarvis', or 'schedule').", None
+
+        # 0. Resolve pending cursor disambiguation BEFORE fast_path (prevents 'Search bar' -> web_search('bar'))
+        disamb_resolved = self._resolve_pending_disambiguation_text(user_id, cleaned)
+        if disamb_resolved is not None:
+            tool_name, params = disamb_resolved
+            return await self._execute_tool_for_user(
+                user_id=user_id, tool_name=tool_name, params=params
+            )
+
+        # 1. Zero-cost fast_path / CLI shortcut routing first
+        parsed = parse_text_command(cleaned)
+        if parsed is not None:
+            tool_name, params = parsed
+            return await self._execute_tool_for_user(
+                user_id=user_id, tool_name=tool_name, params=params
+            )
+
+        # 2. Conversational Gemini router in background thread (never blocks Telegram polling)
+        if self._llm_router is not None:
+            reply_text, tool_req = await asyncio.to_thread(self._llm_router, cleaned)
+        elif self.gemini_api_key:
+            system_prompt = build_conversation_config(
+                self.memory, mode=self.mode
+            ).conversation_config_override["agent"]["prompt"]["prompt"]
+            try:
+                reply_text, tool_req = await asyncio.to_thread(
+                    _ask_gemini_router_sync,
+                    cleaned,
+                    system_prompt=system_prompt,
+                    client_tools=self.client_tools,
+                    api_key=self.gemini_api_key,
+                    model=self.gemini_model,
+                    history=list(self._history),
+                )
+            except Exception as exc:
+                return _format_gemini_error(exc), None
+        else:
+            return "No direct command matched and GEMINI_API_KEY is not configured.", None
+
+        if tool_req is not None:
+            tool_name, params = tool_req
+            return await self._execute_tool_for_user(
+                user_id=user_id, tool_name=tool_name, params=params
+            )
+        return str(reply_text or ""), None
+
+    # --- Telegram Handlers ---
+
+    def _build_start_keyboard(self) -> Any:
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🎙️ Voice (Live)", callback_data="ctl:start_voice_live"),
+                    InlineKeyboardButton("🔊 Voice (11Labs)", callback_data="ctl:start_voice_elevenlabs"),
+                ],
+                [
+                    InlineKeyboardButton("👂 Wake Standby", callback_data="ctl:start_wake_live"),
+                    InlineKeyboardButton("⏹️ Stop Voice", callback_data="ctl:stop_voice"),
+                ],
+                [
+                    InlineKeyboardButton("📊 PC Status", callback_data="ctl:pc_status"),
+                    InlineKeyboardButton("📅 Schedule", callback_data="ctl:schedule"),
+                ],
+            ]
+        )
+
+    async def handle_start(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        if not self._check_auth(getattr(user, "id", None), "start"):
+            return
+        await self._send_plain(
+            update.message,
+            f"Jarvis Control Panel online (mode={self.mode}, dry_run={self.dry_run}).\n"
+            "Pick a button below to activate Jarvis or send any text/voice command:",
+            reply_markup=self._build_start_keyboard(),
+        )
+
+    async def handle_status(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "status"):
+            return
+        reply, markup = await self._execute_tool_for_user(
+            user_id=int(uid), tool_name="pc_control", params={"action": "status"}
+        )
+        await self._send_plain(update.message, reply, reply_markup=markup)
+
+    async def handle_stop(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "stop"):
+            return
+        raw_text = str(getattr(update.message, "text", "") or "").lower()
+        runner = self._launcher_action or _call_local_launcher
+        if any(word in raw_text for word in ("bridge", "telegram", "all")):
+            action = "stop_all" if "all" in raw_text else "stop_telegram"
+            await self._send_plain(
+                update.message,
+                "Stopping all Jarvis processes..." if action == "stop_all" else "Stopping Telegram Bridge...",
+            )
+            await asyncio.to_thread(runner, action)
+            return
+        result = await asyncio.to_thread(runner, "stop_voice")
+        await self._send_plain(update.message, result)
+
+    async def handle_text(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "text"):
+            return
+        text = str(getattr(update.message, "text", "") or "").strip()
+        if self.trace_logger is not None:
+            self.trace_logger.log_transcript("telegram_user", text)
+        reply, markup = await self._route_and_respond(user_id=int(uid), text=text)
+        self._record_history(text, reply)
+        if self.trace_logger is not None:
+            self.trace_logger.log_transcript("telegram_agent", reply)
+        await self._send_plain(update.message, reply, reply_markup=markup)
+
+    async def handle_voice(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "voice"):
+            return
+
+        voice = getattr(update.message, "voice", None)
+        if voice is None:
+            return
+
+        duration = int(getattr(voice, "duration", 0) or 0)
+        file_size = int(getattr(voice, "file_size", 0) or 0)
+        if duration > MAX_VOICE_DURATION_SECS:
+            await self._send_plain(
+                update.message,
+                f"Voice note too long ({duration}s). Maximum allowed is {MAX_VOICE_DURATION_SECS}s.",
+            )
+            return
+        if file_size > MAX_VOICE_FILE_BYTES:
+            await self._send_plain(
+                update.message,
+                "Voice note exceeds the 5 MB safety limit. Please send a shorter clip.",
+            )
+            return
+
+        tg_file = await voice.get_file()
+        audio_bytes = bytes(await tg_file.download_as_bytearray())
+        if len(audio_bytes) > MAX_VOICE_FILE_BYTES:
+            await self._send_plain(update.message, "Voice note exceeds the 5 MB safety limit.")
+            return
+
+        try:
+            if self._voice_transcriber is not None:
+                transcript = await asyncio.to_thread(self._voice_transcriber, audio_bytes)
+            elif self.gemini_api_key:
+                transcript = await asyncio.to_thread(
+                    _transcribe_ogg_with_gemini_sync,
+                    audio_bytes,
+                    self.gemini_api_key,
+                    self.gemini_model,
+                )
+            else:
+                await self._send_plain(
+                    update.message,
+                    "Voice transcription requires GEMINI_API_KEY in .env.",
+                )
+                return
+        except Exception as exc:
+            await self._send_plain(update.message, f"Could not transcribe voice note: {exc}")
+            return
+
+        cleaned = str(transcript or "").strip()
+        if not cleaned:
+            await self._send_plain(update.message, "I couldn't hear any speech in that voice note.")
+            return
+
+        if self.trace_logger is not None:
+            self.trace_logger.log_transcript("telegram_voice_user", cleaned)
+        reply, markup = await self._route_and_respond(user_id=int(uid), text=cleaned)
+        self._record_history(cleaned, reply)
+        if self.trace_logger is not None:
+            self.trace_logger.log_transcript("telegram_agent", reply)
+        await self._send_plain(update.message, f"Heard: {cleaned}\n\n{reply}", reply_markup=markup)
+
+    async def handle_callback(self, update: Any, context: Any) -> None:
+        query = getattr(update, "callback_query", None)
+        if query is None:
+            return
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "callback"):
+            return
+
+        # Always acknowledge callback immediately so Telegram removes the loading spinner
+        await query.answer()
+
+        data = str(getattr(query, "data", "") or "")
+        if data.startswith("ctl:"):
+            ctl_action = data.split(":", 1)[1].strip()
+            await self._handle_control_callback(query, int(uid), ctl_action)
+            return
+
+        if data.startswith("disamb:"):
+            parts_d = data.split(":", 2)
+            await query.edit_message_reply_markup(reply_markup=None)
+            if len(parts_d) != 3 or not parts_d[2].isdigit():
+                await query.message.reply_text("Invalid selection.", parse_mode=None)
+                return
+            entry = self._pop_disambiguation_by_token(parts_d[1], int(uid))
+            idx = int(parts_d[2])
+            if entry is None or not (0 <= idx < len(entry.options)):
+                await query.message.reply_text(
+                    "That selection has expired or was already used.",
+                    parse_mode=None,
+                )
+                return
+            chosen = entry.options[idx]
+            reply, markup = await self._execute_tool_for_user(
+                user_id=int(uid),
+                tool_name="screen_cursor",
+                params={"target": chosen, "action": entry.action, "confirm": entry.confirm},
+            )
+            await self._send_plain(query.message, reply, reply_markup=markup)
+            return
+
+        parts = data.split(":", 2)
+        if len(parts) != 3 or parts[0] != "cb" or parts[1] not in {"approve", "reject"}:
+            await query.edit_message_reply_markup(reply_markup=None)
+            return
+
+        decision, token = parts[1], parts[2]
+        pending = self.confirmations.pop_valid(token, int(uid))
+        await query.edit_message_reply_markup(reply_markup=None)
+
+        if pending is None:
+            await query.message.reply_text(
+                "This confirmation has expired or was already used.",
+                parse_mode=None,
+            )
+            return
+
+        if decision == "reject":
+            if self.trace_logger is not None:
+                self.trace_logger.log(
+                    "telegram_confirm_rejected",
+                    tool=pending.tool_name,
+                    user_id=int(uid),
+                )
+            await query.message.reply_text("Cancelled.", parse_mode=None)
+            return
+
+        confirmed_params = dict(pending.params)
+        confirmed_params["confirm"] = True
+        result = str(await self.client_tools.handle(pending.tool_name, confirmed_params))
+        if self.trace_logger is not None:
+            self.trace_logger.log(
+                "telegram_confirm_approved",
+                tool=pending.tool_name,
+                user_id=int(uid),
+                output=result,
+            )
+        for chunk in chunk_telegram_text(result):
+            await query.message.reply_text(chunk, parse_mode=None)
+
+    async def _handle_control_callback(self, query: Any, user_id: int, ctl_action: str) -> None:
+        launcher_actions = {
+            "start_voice_live",
+            "start_voice_elevenlabs",
+            "start_wake_live",
+            "start_wake_elevenlabs",
+            "stop_voice",
+        }
+        if ctl_action in launcher_actions:
+            runner = self._launcher_action or _call_local_launcher
+            result = await asyncio.to_thread(runner, ctl_action)
+            if self.trace_logger is not None:
+                self.trace_logger.log(
+                    "telegram_control_action",
+                    action=ctl_action,
+                    user_id=user_id,
+                    output=result,
+                )
+            for chunk in chunk_telegram_text(result):
+                await query.message.reply_text(chunk, parse_mode=None)
+            return
+
+        if ctl_action == "pc_status":
+            reply, markup = await self._execute_tool_for_user(
+                user_id=user_id, tool_name="pc_control", params={"action": "status"}
+            )
+            await self._send_plain(query.message, reply, reply_markup=markup)
+            return
+
+        if ctl_action == "schedule":
+            reply, markup = await self._execute_tool_for_user(
+                user_id=user_id, tool_name="get_schedule", params={}
+            )
+            await self._send_plain(query.message, reply, reply_markup=markup)
+            return
+
+        await query.message.reply_text("Unknown control button.", parse_mode=None)
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """Return True for transient startup/network errors (e.g. Windows boot before Wi-Fi connects)."""
+    if isinstance(exc, (OSError, ConnectionError, TimeoutError)):
+        return True
+    name = type(exc).__name__.lower()
+    transient_names = (
+        "networkerror",
+        "timedout",
+        "connecterror",
+        "connecttimeout",
+        "readtimeout",
+        "remoteprotocolerror",
+        "retryerror",
+    )
+    if any(token in name for token in transient_names):
+        return True
+    msg = str(exc).lower()
+    return any(
+        phrase in msg
+        for phrase in ("getaddrinfo failed", "name or service not known", "temporary failure in name resolution", "timed out", "connection refused", "network is unreachable")
+    )
+
+
+def run_polling_with_retry(
+    build_app: Callable[[], Any],
+    *,
+    initial_backoff_secs: float = 2.0,
+    max_backoff_secs: float = 30.0,
+    max_attempts: int | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Run Telegram polling with exponential backoff on transient startup/network failures."""
+    attempt = 0
+    backoff = max(0.1, float(initial_backoff_secs))
+    cap = max(backoff, float(max_backoff_secs))
+    while True:
+        attempt += 1
+        app = build_app()
+        try:
+            app.run_polling(drop_pending_updates=True)
+            return
+        except KeyboardInterrupt:
+            return
+        except Exception as exc:
+            if not _is_transient_network_error(exc):
+                raise
+            if max_attempts is not None and attempt >= max_attempts:
+                raise
+            print(
+                f"Telegram network unavailable ({type(exc).__name__}: {exc}). "
+                f"Retrying in {backoff:.0f}s (attempt {attempt})..."
+            )
+            sleep_fn(backoff)
+            backoff = min(cap, backoff * 2.0)
+
+
+def main(argv: list[str] | None = None) -> None:
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+    parser = argparse.ArgumentParser(description="Jarvis Single-User Telegram Mobile Bridge")
+    parser.add_argument(
+        "--mode",
+        choices=sorted(VALID_MODES),
+        default="all",
+        help="Agent tool profile: 'daily', 'pc', or 'all' (default: all).",
+    )
+    dry_group = parser.add_mutually_exclusive_group()
+    dry_group.add_argument("--dry-run", action="store_true", help="Force DRY_RUN=true.")
+    dry_group.add_argument("--live", action="store_true", help="Force DRY_RUN=false.")
+    parser.add_argument(
+        "--no-wake-lock",
+        action="store_true",
+        help="Disable Windows SetThreadExecutionState wake-lock.",
+    )
+    args = parser.parse_args(argv)
+
+    load_dotenv()
+    token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not token:
+        print("Error: TELEGRAM_BOT_TOKEN is not set in .env.")
+        sys.exit(1)
+
+    try:
+        allowed_ids = parse_allowed_user_ids(os.getenv("TELEGRAM_ALLOWED_USER_IDS"))
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        sys.exit(1)
+
+    if args.dry_run:
+        dry_run = True
+    elif args.live:
+        dry_run = False
+    else:
+        dry_run = is_dry_run_enabled()
+
+    from telegram.ext import (
+        ApplicationBuilder,
+        CallbackQueryHandler,
+        CommandHandler,
+        MessageHandler,
+        filters,
+    )
+
+    memory = JarvisMemory(MEMORY_PATH, default_user_name="Abhijith")
+    trace_logger = TraceLogger(TRACE_PATH)
+    client_tools = create_client_tools(
+        memory,
+        trace_logger=trace_logger,
+        dry_run=dry_run,
+        mode=args.mode,
+        text_mode=True,
+    )
+    bridge = TelegramJarvisBridge(
+        allowed_user_ids=allowed_ids,
+        memory=memory,
+        client_tools=client_tools,
+        trace_logger=trace_logger,
+        mode=args.mode,
+        dry_run=dry_run,
+    )
+
+    def _build_app() -> Any:
+        application = ApplicationBuilder().token(token).build()
+        application.add_handler(CommandHandler("start", bridge.handle_start))
+        application.add_handler(CommandHandler("status", bridge.handle_status))
+        application.add_handler(CommandHandler("stop", bridge.handle_stop))
+        application.add_handler(CommandHandler("end", bridge.handle_stop))
+        application.add_handler(CallbackQueryHandler(bridge.handle_callback))
+        application.add_handler(MessageHandler(filters.VOICE, bridge.handle_voice))
+        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bridge.handle_text))
+        return application
+
+    print(
+        f"Starting Jarvis Telegram Bridge (MODE={args.mode}, DRY_RUN={dry_run}, "
+        f"ALLOWED_USERS={len(allowed_ids)}, WAKE_LOCK={not args.no_wake_lock})... "
+        "Press Ctrl+C to stop."
+    )
+    try:
+        with WindowsWakeLock(enabled=not args.no_wake_lock):
+            run_polling_with_retry(_build_app)
+    finally:
+        client_tools.stop()
+        memory.close()
+
+
+if __name__ == "__main__":
+    main()

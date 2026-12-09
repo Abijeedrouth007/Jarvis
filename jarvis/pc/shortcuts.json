@@ -1,0 +1,330 @@
+{
+  "chrome": {
+    "new_tab": {
+      "keys": ["ctrl", "t"],
+      "description": "open a new browser tab",
+      "aliases": ["open new tab", "new tab", "create new tab"],
+      "risk": "safe"
+    },
+    "close_tab": {
+      "keys": ["ctrl", "w"],
+      "description": "close the current browser tab",
+      "aliases": ["close tab", "close this tab", "close current tab"],
+      "risk": "safe"
+    },
+    "reopen_tab": {
+      "keys": ["ctrl", "shift", "t"],
+      "description": "reopen the last closed tab",
+      "aliases": ["reopen closed tab", "reopen tab", "undo close tab", "bring back closed tab"],
+      "risk": "safe"
+    },
+    "next_tab": {
+      "keys": ["ctrl", "tab"],
+      "description": "switch to the next tab",
+      "aliases": ["next tab", "switch tab", "switch to next tab"],
+      "risk": "safe"
+    },
+    "prev_tab": {
+      "keys": ["ctrl", "shift", "tab"],
+      "description": "switch to the previous tab",
+      "aliases": ["previous tab", "prev tab", "last tab", "switch to previous tab"],
+      "risk": "safe"
+    },
+    "address_bar": {
+      "keys": ["ctrl", "l"],
+      "description": "focus the browser address bar",
+      "aliases": ["focus address bar", "address bar", "url bar", "go to url bar"],
+      "risk": "safe"
+    },
+    "find_in_page": {
+      "keys": ["ctrl", "f"],
+      "description": "find on the current page",
+      "aliases": ["find on page", "find in page", "search page"],
+      "risk": "safe"
+    },
+    "refresh": {
+      "keys": ["ctrl", "r"],
+      "description": "refresh the current page",
+      "aliases": ["refresh page", "reload page", "reload tab", "refresh tab"],
+      "risk": "safe"
+    },
+    "back": {
+      "keys": ["alt", "left"],
+      "description": "go back a page",
+      "aliases": ["go back", "previous page", "browser back"],
+      "risk": "safe"
+    },
+    "forward": {
+      "keys": ["alt", "right"],
+      "description": "go forward a page",
+      "aliases": ["go forward", "next page", "browser forward"],
+      "risk": "safe"
+    },
+    "downloads": {
+      "keys": ["ctrl", "j"],
+      "description": "open browser downloads",
+      "aliases": ["open browser downloads", "show downloads"],
+      "risk": "safe"
+    },
+    "history": {
+      "keys": ["ctrl", "h"],
+      "description": "open browser history",
+      "aliases": ["open browser history", "show history", "browser history"],
+      "risk": "safe"
+    },
+    "incognito": {
+      "keys": ["ctrl", "shift", "n"],
+      "description": "open an incognito window",
+      "aliases": ["open incognito", "incognito window", "private window"],
+      "risk": "safe"
+    },
+    "zoom_in": {
+      "keys": ["ctrl", "plus"],
+      "description": "zoom in",
+      "aliases": ["zoom in"],
+      "risk": "safe"
+    },
+    "zoom_out": {
+      "keys": ["ctrl", "minus"],
+      "description": "zoom out",
+      "aliases": ["zoom out"],
+      "risk": "safe"
+    },
+    "zoom_reset": {
+      "keys": ["ctrl", "0"],
+      "description": "reset zoom level",
+      "aliases": ["reset zoom", "normal zoom"],
+      "risk": "safe"
+    }
+  },
+  "edge": {
+    "new_tab": {
+      "keys": ["ctrl", "t"],
+      "description": "open a new browser tab",
+      "aliases": ["open new tab", "new tab", "create new tab"],
+      "risk": "safe"
+    },
+    "close_tab": {
+      "keys": ["ctrl", "w"],
+      "description": "close the current browser tab",
+      "aliases": ["close tab", "close this tab", "close current tab"],
+      "risk": "safe"
+    },
+    "reopen_tab": {
+      "keys": ["ctrl", "shift", "t"],
+      "description": "reopen the last closed tab",
+      "aliases": ["reopen closed tab", "reopen tab", "undo close tab"],
+      "risk": "safe"
+    },
+    "next_tab": {
+      "keys": ["ctrl", "tab"],
+      "description": "switch to the next tab",
+      "aliases": ["next tab", "switch tab"],
+      "risk": "safe"
+    },
+    "prev_tab": {
+      "keys": ["ctrl", "shift", "tab"],
+      "description": "switch to the previous tab",
+      "aliases": ["previous tab", "prev tab", "last tab"],
+      "risk": "safe"
+    },
+    "address_bar": {
+      "keys": ["ctrl", "l"],
+      "description": "focus the browser address bar",
+      "aliases": ["focus address bar", "address bar", "url bar"],
+      "risk": "safe"
+    },
+    "refresh": {
+      "keys": ["ctrl", "r"],
+      "description": "refresh the current page",
+      "aliases": ["refresh page", "reload page", "reload tab"],
+      "risk": "safe"
+    }
+  },
+  "vscode": {
+    "command_palette": {
+      "keys": ["ctrl", "shift", "p"],
+      "description": "open VS Code command palette",
+      "aliases": ["command palette", "open command palette"],
+      "risk": "safe"
+    },
+    "quick_open": {
+      "keys": ["ctrl", "p"],
+      "description": "open quick file picker",
+      "aliases": ["quick open", "find file"],
+      "risk": "safe"
+    },
+    "toggle_terminal": {
+      "keys": ["ctrl", "oem_3"],
+      "description": "toggle integrated terminal",
+      "aliases": ["toggle terminal", "open terminal", "show terminal"],
+      "risk": "safe"
+    },
+    "toggle_sidebar": {
+      "keys": ["ctrl", "b"],
+      "description": "toggle VS Code sidebar",
+      "aliases": ["toggle sidebar", "hide sidebar", "show sidebar"],
+      "risk": "safe"
+    },
+    "save_file": {
+      "keys": ["ctrl", "s"],
+      "description": "save the current file",
+      "aliases": ["save file", "save current file"],
+      "risk": "safe"
+    },
+    "find_in_files": {
+      "keys": ["ctrl", "shift", "f"],
+      "description": "search across workspace files",
+      "aliases": ["find in files", "search workspace"],
+      "risk": "safe"
+    }
+  },
+  "explorer": {
+    "new_folder": {
+      "keys": ["ctrl", "shift", "n"],
+      "description": "create a new folder",
+      "aliases": ["new folder", "create new folder"],
+      "risk": "safe"
+    },
+    "rename": {
+      "keys": ["f2"],
+      "description": "rename selected item",
+      "aliases": ["rename item", "rename file"],
+      "risk": "safe"
+    },
+    "address_bar": {
+      "keys": ["alt", "d"],
+      "description": "focus Explorer address bar",
+      "aliases": ["focus address bar", "address bar"],
+      "risk": "safe"
+    }
+  },
+  "global": {
+    "new_tab": {
+      "keys": ["ctrl", "t"],
+      "description": "open a new tab",
+      "aliases": ["open new tab", "new tab", "create new tab"],
+      "risk": "safe"
+    },
+    "close_tab": {
+      "keys": ["ctrl", "w"],
+      "description": "close the current tab",
+      "aliases": ["close tab", "close this tab", "close current tab"],
+      "risk": "safe"
+    },
+    "reopen_tab": {
+      "keys": ["ctrl", "shift", "t"],
+      "description": "reopen the last closed tab",
+      "aliases": ["reopen closed tab", "reopen tab", "undo close tab"],
+      "risk": "safe"
+    },
+    "next_tab": {
+      "keys": ["ctrl", "tab"],
+      "description": "switch to the next tab",
+      "aliases": ["next tab", "switch tab"],
+      "risk": "safe"
+    },
+    "prev_tab": {
+      "keys": ["ctrl", "shift", "tab"],
+      "description": "switch to the previous tab",
+      "aliases": ["previous tab", "prev tab"],
+      "risk": "safe"
+    },
+    "address_bar": {
+      "keys": ["ctrl", "l"],
+      "description": "focus the address bar",
+      "aliases": ["focus address bar", "address bar", "url bar"],
+      "risk": "safe"
+    },
+    "refresh": {
+      "keys": ["ctrl", "r"],
+      "description": "refresh the current view",
+      "aliases": ["refresh page", "reload page", "refresh"],
+      "risk": "safe"
+    },
+    "find": {
+      "keys": ["ctrl", "f"],
+      "description": "open find bar",
+      "aliases": ["find on page", "find in page"],
+      "risk": "safe"
+    },
+    "save": {
+      "keys": ["ctrl", "s"],
+      "description": "save current document",
+      "aliases": ["save file", "save document"],
+      "risk": "safe"
+    },
+    "undo": {
+      "keys": ["ctrl", "z"],
+      "description": "undo last action",
+      "aliases": ["undo", "undo that"],
+      "risk": "safe"
+    },
+    "redo": {
+      "keys": ["ctrl", "y"],
+      "description": "redo last action",
+      "aliases": ["redo", "redo that"],
+      "risk": "safe"
+    },
+    "copy": {
+      "keys": ["ctrl", "c"],
+      "description": "copy selection",
+      "aliases": ["copy selection", "copy that"],
+      "risk": "safe"
+    },
+    "paste": {
+      "keys": ["ctrl", "v"],
+      "description": "paste from clipboard",
+      "aliases": ["paste clipboard", "paste that"],
+      "risk": "safe"
+    },
+    "select_all": {
+      "keys": ["ctrl", "a"],
+      "description": "select all",
+      "aliases": ["select all"],
+      "risk": "safe"
+    },
+    "switch_window": {
+      "keys": ["alt", "tab"],
+      "description": "switch to previous window",
+      "aliases": ["switch window", "next window", "alt tab"],
+      "risk": "safe"
+    },
+    "snap_left": {
+      "keys": ["win", "left"],
+      "description": "snap active window left",
+      "aliases": ["snap window left", "snap left"],
+      "risk": "safe"
+    },
+    "snap_right": {
+      "keys": ["win", "right"],
+      "description": "snap active window right",
+      "aliases": ["snap window right", "snap right"],
+      "risk": "safe"
+    },
+    "maximize_window": {
+      "keys": ["win", "up"],
+      "description": "maximize active window",
+      "aliases": ["maximize window", "maximise window"],
+      "risk": "safe"
+    },
+    "clipboard_history": {
+      "keys": ["win", "v"],
+      "description": "open Windows clipboard history",
+      "aliases": ["clipboard history", "open clipboard history"],
+      "risk": "safe"
+    },
+    "screenshot_snip": {
+      "keys": ["win", "shift", "s"],
+      "description": "open Windows screen snipping overlay",
+      "aliases": ["take a screenshot", "snip screen", "screenshot snip"],
+      "risk": "safe"
+    },
+    "close_window": {
+      "keys": ["alt", "f4"],
+      "description": "close the active window",
+      "aliases": ["close window", "close this window", "close app"],
+      "risk": "confirm"
+    }
+  }
+}

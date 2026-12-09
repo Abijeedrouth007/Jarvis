@@ -1,0 +1,13 @@
+python-dotenv
+elevenlabs
+sounddevice
+requests
+ddgs
+google-api-python-client
+google-auth-httplib2
+google-auth-oauthlib
+python-dateutil
+google-genai
+Pillow
+comtypes
+python-telegram-bot
