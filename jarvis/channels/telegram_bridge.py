@@ -5,6 +5,7 @@ import asyncio
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import io
 import json
 import os
 from pathlib import Path
@@ -19,9 +20,16 @@ import urllib.request
 from dotenv import load_dotenv
 
 from jarvis.core.memory import JarvisMemory
+from jarvis.core.skill_author import format_skill_preview
+from jarvis.core.skill_registry import SkillRegistry
+from jarvis.core.task_orchestrator import (
+    TaskOrchestrator,
+    make_sync_client_tool_executor,
+)
 from jarvis.core.tools import VALID_MODES, create_client_tools
 from jarvis.core.trace import TraceLogger, is_dry_run_enabled
 from jarvis.pc import vision_tools
+from jarvis.pc.cursor_control import pop_last_disambiguation_matches
 from voice_assistant import (
     MEMORY_PATH,
     TRACE_PATH,
@@ -123,30 +131,87 @@ def extract_disambiguation_options(output: str) -> list[str]:
     return [opt.strip() for opt in re.findall(r"'([^']+)'", raw_list) if opt.strip()][:5]
 
 
-def match_disambiguation_reply(reply_text: str, options: list[str]) -> str | None:
-    """Match a user's follow-up text (e.g. 'Search bar' or '2') to a unique disambiguation option."""
+_SCREENSHOT_REQ_RE = re.compile(
+    r"^(?:(?:hey|hi|ok|okay)\s+)?(?:jarvis[\s,:;!\-]+)?"
+    r"(?:please\s+)?"
+    r"(?:"
+    r"(?:send|show|give|take|capture|grab)(?:\s+me)?\s+(?:a\s+|the\s+)?screenshot(?:\s+of\s+(?:my\s+screen|what(?:'s|\s+is)\s+on\s+my\s+screen|the\s+screen))?"
+    r"|screenshot(?:\s+of\s+(?:my\s+screen|what(?:'s|\s+is)\s+on\s+my\s+screen|the\s+screen))?"
+    r"|(?:send|show)\s+me\s+(?:a\s+pic(?:ture)?|an?\s+image|a\s+photo)\s+of\s+(?:my\s+screen|what(?:'s|\s+is)\s+on\s+my\s+screen)"
+    r"|show\s+me\s+my\s+screen"
+    r")"
+    r"(?:\s+please)?[?.!]*$",
+    re.IGNORECASE,
+)
+
+
+def is_screenshot_request(text: str) -> bool:
+    """Return True when the user asks to capture and send a local Windows screenshot to Telegram."""
+    cleaned = " ".join(str(text or "").strip().split())
+    return bool(cleaned and _SCREENSHOT_REQ_RE.match(cleaned))
+
+
+def _build_active_window_context(window_reader: Callable[[], dict[str, str]] | None = None) -> str:
+    """Build a compact live active-window context block for the Telegram Gemini router."""
+    reader = window_reader or vision_tools.get_active_window_info
+    try:
+        info = reader()
+    except Exception:
+        info = {}
+    if not isinstance(info, dict):
+        info = {}
+    title = str(info.get("title") or "").strip()
+    process = str(info.get("process") or "").strip()
+    app_hint = str(info.get("app_hint") or "").strip()
+
+    win_desc = "Unknown"
+    if title and process:
+        win_desc = f'"{title}" ({process}, app={app_hint or "unknown"})'
+    elif title or process:
+        win_desc = title or process
+
+    return (
+        "\n\n[LIVE PC CONTEXT & TELEGRAM TOOL RULES]\n"
+        f"- Active foreground window: {win_desc}\n"
+        "- To close a browser tab (even if user says 'close the current tab and leave'), call pc_control(action='close_tab') — NEVER use screen_cursor on a tab 'Close' X button.\n"
+        "- To open a new browser tab, call pc_control(action='new_tab').\n"
+        "- NEVER pass bare pronouns like 'it', 'this', 'that', or 'song' as query to open_website. Resolve the actual song/video name from the active window title or recent chat history, or use screen_cursor to click the visible result.\n"
+        "- When the user says 'select first one' / 'click the first video' on a browser search page, call screen_cursor with a clear visual description (e.g. 'first video result') so Vision locates it."
+    )
+
+
+def _match_disambiguation_index(reply_text: str, options: list[str]) -> int | None:
+    """Match a user's follow-up text (e.g. 'Search bar' or '2') to a unique disambiguation index."""
     cleaned = " ".join(str(reply_text or "").strip().lower().split())
     if not cleaned or not options:
         return None
     if cleaned.isdigit():
         idx = int(cleaned) - 1
         if 0 <= idx < len(options):
-            return options[idx]
+            return idx
         return None
-    exact = [opt for opt in options if opt.lower() == cleaned]
+    exact = [i for i, opt in enumerate(options) if opt.lower() == cleaned]
     if len(exact) == 1:
         return exact[0]
-    substr = [opt for opt in options if cleaned in opt.lower()]
+    substr = [i for i, opt in enumerate(options) if cleaned in opt.lower()]
     if len(substr) == 1:
         return substr[0]
     reply_tokens = set(re.findall(r"[a-z0-9]+", cleaned))
     if reply_tokens:
         token_hits = [
-            opt for opt in options if reply_tokens.issubset(set(re.findall(r"[a-z0-9]+", opt.lower())))
+            i
+            for i, opt in enumerate(options)
+            if reply_tokens.issubset(set(re.findall(r"[a-z0-9]+", opt.lower())))
         ]
         if len(token_hits) == 1:
             return token_hits[0]
     return None
+
+
+def match_disambiguation_reply(reply_text: str, options: list[str]) -> str | None:
+    """Match a user's follow-up text (e.g. 'Search bar' or '2') to a unique disambiguation option."""
+    idx = _match_disambiguation_index(reply_text, options)
+    return options[idx] if idx is not None else None
 
 
 @dataclass(frozen=True)
@@ -157,6 +222,7 @@ class PendingDisambiguation:
     confirm: bool
     options: tuple[str, ...]
     expires_at: float
+    coords: tuple[tuple[int, int] | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -437,6 +503,9 @@ class TelegramJarvisBridge:
         voice_transcriber: Callable[[bytes], str] | None = None,
         llm_router: Callable[[str], tuple[str | None, tuple[str, dict[str, Any]] | None]] | None = None,
         launcher_action: Callable[[str], str] | None = None,
+        screenshot_capturer: Callable[[], tuple[bytes, str, int, int]] | None = None,
+        window_reader: Callable[[], dict[str, str]] | None = None,
+        orchestrator: TaskOrchestrator | None = None,
     ) -> None:
         if not allowed_user_ids:
             raise ValueError("allowed_user_ids cannot be empty.")
@@ -449,9 +518,16 @@ class TelegramJarvisBridge:
         self.gemini_api_key = (gemini_api_key if gemini_api_key is not None else (os.getenv("GEMINI_API_KEY") or "")).strip()
         self.gemini_model = (gemini_model or resolve_telegram_gemini_model()).strip()
         self.confirmations = confirmations or PendingConfirmationStore()
+        self.orchestrator = orchestrator or TaskOrchestrator(
+            memory=memory,
+            trace_logger=trace_logger,
+            dry_run=dry_run,
+        )
         self._voice_transcriber = voice_transcriber
         self._llm_router = llm_router
         self._launcher_action = launcher_action
+        self._screenshot_capturer = screenshot_capturer
+        self._window_reader = window_reader
         self._history: list[tuple[str, str]] = []
         self._disambiguations_by_user: dict[int, PendingDisambiguation] = {}
         self._disambiguations_by_token: dict[str, PendingDisambiguation] = {}
@@ -497,6 +573,24 @@ class TelegramJarvisBridge:
             ]
         )
 
+    def _build_plan_approval_keyboard(self, plan_id: int, approval_token: str) -> Any:
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "Approve Plan",
+                        callback_data=f"plan:approve:{plan_id}:{approval_token}",
+                    ),
+                    InlineKeyboardButton(
+                        "Reject Plan",
+                        callback_data=f"plan:reject:{plan_id}:{approval_token}",
+                    ),
+                ]
+            ]
+        )
+
     def _build_disambiguation_keyboard(self, token: str, options: tuple[str, ...]) -> Any:
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -513,12 +607,14 @@ class TelegramJarvisBridge:
         action: str,
         confirm: bool,
         options: list[str],
+        coords: list[tuple[int, int] | None] | None = None,
         ttl_secs: float = 90.0,
     ) -> PendingDisambiguation:
         prev = self._disambiguations_by_user.pop(user_id, None)
         if prev is not None:
             self._disambiguations_by_token.pop(prev.token, None)
         token = secrets.token_urlsafe(9)
+        norm_coords: tuple[tuple[int, int] | None, ...] = tuple(coords) if coords else ()
         entry = PendingDisambiguation(
             token=token,
             user_id=user_id,
@@ -526,6 +622,7 @@ class TelegramJarvisBridge:
             confirm=confirm,
             options=tuple(options),
             expires_at=time.monotonic() + ttl_secs,
+            coords=norm_coords,
         )
         self._disambiguations_by_user[user_id] = entry
         self._disambiguations_by_token[token] = entry
@@ -541,6 +638,18 @@ class TelegramJarvisBridge:
             return None
         return entry
 
+    def _build_disambiguation_params(self, entry: PendingDisambiguation, idx: int) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "target": entry.options[idx],
+            "action": entry.action,
+            "confirm": entry.confirm,
+        }
+        if 0 <= idx < len(entry.coords) and entry.coords[idx] is not None:
+            cx, cy = entry.coords[idx]  # type: ignore[misc]
+            params["x"] = int(cx)
+            params["y"] = int(cy)
+        return params
+
     def _resolve_pending_disambiguation_text(self, user_id: int, text: str) -> tuple[str, dict[str, Any]] | None:
         entry = self._disambiguations_by_user.get(user_id)
         if entry is None:
@@ -549,12 +658,12 @@ class TelegramJarvisBridge:
             self._disambiguations_by_user.pop(user_id, None)
             self._disambiguations_by_token.pop(entry.token, None)
             return None
-        chosen = match_disambiguation_reply(text, list(entry.options))
-        if chosen is None:
+        idx = _match_disambiguation_index(text, list(entry.options))
+        if idx is None:
             return None
         self._disambiguations_by_user.pop(user_id, None)
         self._disambiguations_by_token.pop(entry.token, None)
-        return "screen_cursor", {"target": chosen, "action": entry.action, "confirm": entry.confirm}
+        return "screen_cursor", self._build_disambiguation_params(entry, idx)
 
     async def _execute_tool_for_user(
         self,
@@ -568,6 +677,7 @@ class TelegramJarvisBridge:
             return f"Tool '{tool_name}' is not available in mode '{self.mode}'.", None
 
         result = str(await self.client_tools.handle(tool_name, params))
+        structured_disamb = pop_last_disambiguation_matches() if tool_name == "screen_cursor" else []
         if _needs_confirmation_gate(result):
             pending = self.confirmations.create(
                 tool_name=tool_name,
@@ -578,11 +688,18 @@ class TelegramJarvisBridge:
         if tool_name == "screen_cursor":
             options = extract_disambiguation_options(result)
             if options:
+                coords: list[tuple[int, int] | None] = []
+                for idx in range(len(options)):
+                    if idx < len(structured_disamb) and "x" in structured_disamb[idx] and "y" in structured_disamb[idx]:
+                        coords.append((int(structured_disamb[idx]["x"]), int(structured_disamb[idx]["y"])))
+                    else:
+                        coords.append(None)
                 disamb = self._store_disambiguation(
                     user_id=user_id,
                     action=str(params.get("action") or "click"),
                     confirm=bool(params.get("confirm", False)),
                     options=options,
+                    coords=coords,
                 )
                 return result, self._build_disambiguation_keyboard(disamb.token, disamb.options)
         return result, None
@@ -615,6 +732,7 @@ class TelegramJarvisBridge:
             system_prompt = build_conversation_config(
                 self.memory, mode=self.mode
             ).conversation_config_override["agent"]["prompt"]["prompt"]
+            system_prompt = system_prompt + _build_active_window_context(self._window_reader)
             try:
                 reply_text, tool_req = await asyncio.to_thread(
                     _ask_gemini_router_sync,
@@ -698,6 +816,139 @@ class TelegramJarvisBridge:
         result = await asyncio.to_thread(runner, "stop_voice")
         await self._send_plain(update.message, result)
 
+    async def _send_local_screenshot(self, message: Any, *, prefix_text: str = "") -> str:
+        """Capture the Windows screen locally (zero Gemini calls) and send it as a Telegram photo."""
+        if self.dry_run:
+            reply = "[DRY RUN] Would capture a local Windows screenshot and send it to Telegram."
+            await self._send_plain(message, f"{prefix_text}{reply}" if prefix_text else reply)
+            return reply
+
+        capturer = self._screenshot_capturer or (
+            lambda: vision_tools.capture_screen_with_size(max_dim=1600, quality=85)
+        )
+        reader = self._window_reader or vision_tools.get_active_window_info
+        try:
+            img_bytes, _mime, width, height = await asyncio.to_thread(capturer)
+        except Exception as exc:
+            err = f"Could not capture local Windows screenshot: {exc}"
+            await self._send_plain(message, f"{prefix_text}{err}" if prefix_text else err)
+            return err
+
+        try:
+            win = await asyncio.to_thread(reader)
+        except Exception:
+            win = {}
+        title = str((win or {}).get("title") or "").strip()
+        caption = f"Screen ({width}x{height})"
+        if title:
+            caption = f"{caption} — {title[:120]}"
+        if prefix_text:
+            caption = f"{prefix_text.strip()} | {caption}"
+
+        buf = io.BytesIO(img_bytes)
+        buf.name = "jarvis_screen.jpg"
+        await message.reply_photo(photo=buf, caption=caption[:1000])
+        if self.trace_logger is not None:
+            self.trace_logger.log("telegram_screenshot", width=width, height=height, window=title[:120])
+        return f"Sent local screenshot ({width}x{height})."
+
+    async def handle_screenshot(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "screenshot"):
+            return
+        reply = await self._send_local_screenshot(update.message)
+        if self.trace_logger is not None:
+            self.trace_logger.log_transcript("telegram_agent", reply)
+
+    async def handle_plan(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "plan"):
+            return
+        raw_text = str(getattr(update.message, "text", "") or "").strip()
+        parts = raw_text.split(maxsplit=1)
+        goal = parts[1].strip() if len(parts) > 1 else ""
+        if not goal:
+            await self._send_plain(update.message, "Usage: /plan <goal or multi-step task>")
+            return
+        plan = self.orchestrator.submit_goal(goal=goal, mode=self.mode, async_run=True)
+        await self._send_plain(
+            update.message,
+            f"Started System-2 planning for task plan #{plan['id']}: '{plan['goal']}'. "
+            "I'll send the summary card as soon as it's ready.",
+        )
+
+        finished = await asyncio.to_thread(self.orchestrator.wait_for_plan, plan["id"], 60.0)
+        if finished is None:
+            return
+        summary = self.orchestrator.format_plan_summary(finished)
+        markup = (
+            self._build_plan_approval_keyboard(int(finished["id"]), str(finished["approval_token"]))
+            if finished.get("status") == "pending_approval"
+            else None
+        )
+        await self._send_plain(update.message, summary, reply_markup=markup)
+
+    def _skill_registry(self) -> SkillRegistry:
+        return SkillRegistry(Path(self.memory.path).parent / "skills")
+
+    @staticmethod
+    def _build_skill_approval_keyboard(slug: str, version: int) -> Any:
+        try:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+            return InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("Approve Skill", callback_data=f"skill:approve:{slug}:{version}"),
+                        InlineKeyboardButton("Reject", callback_data=f"skill:reject:{slug}:{version}"),
+                    ]
+                ]
+            )
+        except Exception:
+            return None
+
+    async def handle_skills(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "skills"):
+            return
+        reg = self._skill_registry()
+        listing = reg.list_skills(mode=self.mode, include_pending=True)
+        pending = [s for s in listing["pending"] if s.status == "pending"]
+        if pending:
+            for skill in pending[:3]:
+                preview = format_skill_preview(skill)
+                markup = self._build_skill_approval_keyboard(skill.slug, skill.version)
+                await self._send_plain(update.message, preview, reply_markup=markup)
+            return
+        active = listing["active"]
+        if not active:
+            await self._send_plain(update.message, "No learned skills yet. Ask Jarvis to propose a new skill.")
+            return
+        lines = [f"- {s.slug} v{s.version} (T{s.tier}, {s.mode}): {s.description}" for s in active[:10]]
+        await self._send_plain(update.message, "Active learned skills:\n" + "\n".join(lines))
+
+    async def handle_plans(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "plans"):
+            return
+        pending = self.memory.list_task_plans(statuses=("pending_approval",), limit=3)
+        if pending:
+            for plan in pending:
+                summary = self.orchestrator.format_plan_summary(plan)
+                markup = self._build_plan_approval_keyboard(int(plan["id"]), str(plan["approval_token"]))
+                await self._send_plain(update.message, summary, reply_markup=markup)
+            return
+        recent = self.memory.list_task_plans(limit=5)
+        if not recent:
+            await self._send_plain(update.message, "No System-2 task plans yet. Use /plan <goal> to create one.")
+            return
+        lines = [f"#{p['id']} [{p['status']}]: {p['goal']}" for p in recent]
+        await self._send_plain(update.message, "Recent task plans:\n" + "\n".join(lines))
+
     async def handle_text(self, update: Any, context: Any) -> None:
         user = getattr(update, "effective_user", None)
         uid = getattr(user, "id", None)
@@ -706,6 +957,12 @@ class TelegramJarvisBridge:
         text = str(getattr(update.message, "text", "") or "").strip()
         if self.trace_logger is not None:
             self.trace_logger.log_transcript("telegram_user", text)
+        if is_screenshot_request(text):
+            reply = await self._send_local_screenshot(update.message)
+            self._record_history(text, reply)
+            if self.trace_logger is not None:
+                self.trace_logger.log_transcript("telegram_agent", reply)
+            return
         reply, markup = await self._route_and_respond(user_id=int(uid), text=text)
         self._record_history(text, reply)
         if self.trace_logger is not None:
@@ -770,6 +1027,12 @@ class TelegramJarvisBridge:
 
         if self.trace_logger is not None:
             self.trace_logger.log_transcript("telegram_voice_user", cleaned)
+        if is_screenshot_request(cleaned):
+            reply = await self._send_local_screenshot(update.message, prefix_text=f"Heard: {cleaned}")
+            self._record_history(cleaned, reply)
+            if self.trace_logger is not None:
+                self.trace_logger.log_transcript("telegram_agent", reply)
+            return
         reply, markup = await self._route_and_respond(user_id=int(uid), text=cleaned)
         self._record_history(cleaned, reply)
         if self.trace_logger is not None:
@@ -808,13 +1071,63 @@ class TelegramJarvisBridge:
                     parse_mode=None,
                 )
                 return
-            chosen = entry.options[idx]
+            params = self._build_disambiguation_params(entry, idx)
             reply, markup = await self._execute_tool_for_user(
                 user_id=int(uid),
                 tool_name="screen_cursor",
-                params={"target": chosen, "action": entry.action, "confirm": entry.confirm},
+                params=params,
             )
             await self._send_plain(query.message, reply, reply_markup=markup)
+            return
+
+        if data.startswith("skill:"):
+            skill_parts = data.split(":", 3)
+            await query.edit_message_reply_markup(reply_markup=None)
+            if len(skill_parts) != 4 or skill_parts[1] not in {"approve", "reject"}:
+                await query.message.reply_text("Invalid skill callback.", parse_mode=None)
+                return
+            sk_action, sk_slug, sk_ver_raw = skill_parts[1], skill_parts[2], skill_parts[3]
+            reg = self._skill_registry()
+            if sk_action == "reject":
+                try:
+                    _, msg = await asyncio.to_thread(reg.reject, sk_slug)
+                except ValueError as exc:
+                    msg = str(exc)
+            else:
+                ver = int(sk_ver_raw) if sk_ver_raw.isdigit() else None
+                try:
+                    _, msg, _ = await asyncio.to_thread(reg.approve, sk_slug, version=ver)
+                except ValueError as exc:
+                    msg = str(exc)
+            for chunk in chunk_telegram_text(msg):
+                await query.message.reply_text(chunk, parse_mode=None)
+            return
+
+        if data.startswith("plan:"):
+            plan_parts = data.split(":", 3)
+            await query.edit_message_reply_markup(reply_markup=None)
+            if len(plan_parts) != 4 or plan_parts[1] not in {"approve", "reject"}:
+                await query.message.reply_text("Invalid task plan callback.", parse_mode=None)
+                return
+            plan_action, plan_id_raw, plan_token = plan_parts[1], plan_parts[2], plan_parts[3]
+            if plan_action == "reject":
+                _, msg, _ = await asyncio.to_thread(
+                    self.orchestrator.reject_plan,
+                    plan_id_raw,
+                    reason="Rejected via Telegram",
+                )
+                for chunk in chunk_telegram_text(msg):
+                    await query.message.reply_text(chunk, parse_mode=None)
+                return
+            executor = make_sync_client_tool_executor(self.client_tools)
+            _, msg, _ = await asyncio.to_thread(
+                self.orchestrator.approve_and_execute,
+                plan_id_raw,
+                tool_executor=executor,
+                approval_token=plan_token,
+            )
+            for chunk in chunk_telegram_text(msg):
+                await query.message.reply_text(chunk, parse_mode=None)
             return
 
         parts = data.split(":", 2)
@@ -1023,6 +1336,10 @@ def main(argv: list[str] | None = None) -> None:
         application = ApplicationBuilder().token(token).build()
         application.add_handler(CommandHandler("start", bridge.handle_start))
         application.add_handler(CommandHandler("status", bridge.handle_status))
+        application.add_handler(CommandHandler("screenshot", bridge.handle_screenshot))
+        application.add_handler(CommandHandler("plan", bridge.handle_plan))
+        application.add_handler(CommandHandler("plans", bridge.handle_plans))
+        application.add_handler(CommandHandler("skills", bridge.handle_skills))
         application.add_handler(CommandHandler("stop", bridge.handle_stop))
         application.add_handler(CommandHandler("end", bridge.handle_stop))
         application.add_handler(CallbackQueryHandler(bridge.handle_callback))

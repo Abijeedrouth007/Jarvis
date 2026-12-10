@@ -57,16 +57,16 @@ class TestStarkPromptAndCues(unittest.TestCase):
 
         # Daily mode Pattern A isolation & rules
         self.assertIn("Daily Assistant", daily_prompt)
-        self.assertNotIn("open_app", daily_prompt)
+        self.assertNotIn("open_target", daily_prompt)
         self.assertNotIn("read_clipboard", daily_prompt)
         self.assertNotIn("ask_screen", daily_prompt)
-        self.assertIn("delete_calendar_event", daily_prompt)
+        self.assertIn("manage_calendar", daily_prompt)
         self.assertIn("Never save live weather or live web search results into permanent memory", daily_prompt)
         self.assertIn("Private diary entry", daily_prompt)
 
         # PC mode Pattern A isolation, active-window guidance, & rules
         self.assertIn("PC Controller", pc_prompt)
-        self.assertIn("open_app", pc_prompt)
+        self.assertIn("open_target", pc_prompt)
         self.assertIn("read_clipboard", pc_prompt)
         self.assertIn("ask_screen", pc_prompt)
         self.assertIn("active window context", pc_prompt)
@@ -79,14 +79,16 @@ class TestStarkPromptAndCues(unittest.TestCase):
 
         # All mode retains both domains + active-window guidance + permanent memory rule
         self.assertIn("active window context", all_prompt)
-        self.assertIn("delete_calendar_event", all_prompt)
+        self.assertIn("manage_calendar", all_prompt)
         self.assertIn("lock_screen", all_prompt)
         self.assertIn("Never save live weather or live web search results into permanent memory", all_prompt)
 
     def test_client_tool_count_is_21(self) -> None:
         all_tools = create_client_tools(self.memory, trace_logger=self.trace, dry_run=True, mode="all")
         try:
-            self.assertEqual(len(all_tools.tools), 21)
+            from evals import DAILY_ONLY_TOOLS, PC_ONLY_TOOLS, SHARED_TOOLS
+
+            self.assertEqual(set(all_tools.tools.keys()), DAILY_ONLY_TOOLS | PC_ONLY_TOOLS | SHARED_TOOLS)
         finally:
             all_tools.stop()
 

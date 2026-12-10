@@ -314,7 +314,7 @@ _LIST_SHORTCUTS_RE = re.compile(
     re.IGNORECASE,
 )
 _CLOSE_TAB_RE = re.compile(
-    r"^close\s+(?:this\s+|the\s+|current\s+)?tab$",
+    r"^close\s+(?:this\s+|the\s+|current\s+)?(?:current\s+)?tab(?:\s+and\s+(?:leave|exit))?$",
     re.IGNORECASE,
 )
 _HOVER_CURSOR_RE = re.compile(

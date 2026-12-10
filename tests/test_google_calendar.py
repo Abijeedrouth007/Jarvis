@@ -83,8 +83,7 @@ class TestGoogleCalendar(unittest.TestCase):
     def test_calendar_client_tools_registered(
         self, mock_list: MagicMock, mock_create: MagicMock
     ) -> None:
-        self.assertTrue(self.client_tools.is_registered("add_calendar_event"))
-        self.assertTrue(self.client_tools.is_registered("get_calendar_events"))
+        self.assertTrue(self.client_tools.is_registered("manage_calendar"))
 
         async def run_tools() -> None:
             r1 = await self.client_tools.handle(

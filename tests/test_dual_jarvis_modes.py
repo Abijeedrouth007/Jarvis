@@ -47,15 +47,15 @@ class TestDualJarvisModes(unittest.TestCase):
             pc_names = set(pc_tools.tools.keys())
             all_names = set(all_tools.tools.keys())
 
-            self.assertEqual(len(daily_names), 14)
-            self.assertEqual(len(pc_names), 9)
-            self.assertEqual(len(all_names), 21)
+            from evals import DAILY_ONLY_TOOLS, PC_ONLY_TOOLS, SHARED_TOOLS
+
+            self.assertEqual(daily_names, DAILY_ONLY_TOOLS | SHARED_TOOLS)
+            self.assertEqual(pc_names, PC_ONLY_TOOLS | SHARED_TOOLS)
+            self.assertEqual(all_names, DAILY_ONLY_TOOLS | PC_ONLY_TOOLS | SHARED_TOOLS)
 
             # Daily mode has zero PC/vision/cursor tools
             for pc_only in (
-                "open_app",
-                "open_folder",
-                "open_website",
+                "open_target",
                 "pc_control",
                 "read_clipboard",
                 "ask_screen",
@@ -66,7 +66,7 @@ class TestDualJarvisModes(unittest.TestCase):
                 self.assertIn(pc_only, all_names)
 
             # PC mode has zero Daily note/task/calendar/search tools
-            for daily_only in ("save_note", "add_task", "add_calendar_event", "web_search", "get_weather"):
+            for daily_only in ("manage_notes", "manage_tasks", "manage_calendar", "web_search", "get_weather"):
                 self.assertNotIn(daily_only, pc_names)
                 self.assertIn(daily_only, daily_names)
 
@@ -135,14 +135,14 @@ class TestDualJarvisModes(unittest.TestCase):
         ]["prompt"]["prompt"]
 
         self.assertIn("Daily Assistant", daily_prompt)
-        self.assertNotIn("open_app", daily_prompt)
+        self.assertNotIn("open_target", daily_prompt)
         self.assertNotIn("read_clipboard", daily_prompt)
         self.assertNotIn("ask_screen", daily_prompt)
         self.assertNotIn("screen_cursor", daily_prompt)
         self.assertIn("Secret personal note", daily_prompt)
 
         self.assertIn("PC Controller", pc_prompt)
-        self.assertIn("open_app", pc_prompt)
+        self.assertIn("open_target", pc_prompt)
         self.assertIn("read_clipboard", pc_prompt)
         self.assertIn("ask_screen", pc_prompt)
         self.assertIn("screen_cursor", pc_prompt)
@@ -300,6 +300,9 @@ class TestDualJarvisModes(unittest.TestCase):
                     target="Chrome",
                     action="click",
                     confirm=False,
+                    text="",
+                    refine=False,
+                    press_enter=False,
                     dry_run=True,
                     trace_logger=self.trace,
                 )

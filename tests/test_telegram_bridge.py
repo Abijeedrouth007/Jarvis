@@ -117,7 +117,7 @@ class TestListFolderFiles(unittest.TestCase):
         try:
             # open_folder supports list_only without adding any separate list_folder_files tool
             self.assertNotIn("list_folder_files", ct.tools)
-            self.assertIn("open_folder", ct.tools)
+            self.assertIn("open_target", ct.tools)
             res = asyncio.run(ct.handle("open_folder", {"folder_name": "work", "list_only": True}))
             self.assertIn("voice_assistant.py", res)
             self.assertNotIn("Token.JSON", res)
@@ -309,6 +309,105 @@ class TestTelegramBridgeSecurityAndFlows(unittest.TestCase):
 
         with patch.dict(os.environ, {"GEMINI_TELEGRAM_MODEL": "gemini-3.5-flash-lite"}, clear=False):
             self.assertEqual(resolve_telegram_gemini_model(), "gemini-3.5-flash-lite")
+
+    def test_local_screenshot_request_sends_photo_without_gemini(self) -> None:
+        from jarvis.channels.telegram_bridge import is_screenshot_request
+
+        self.assertTrue(is_screenshot_request("Send me the screenshot of what's on my screen"))
+        self.assertTrue(is_screenshot_request("send screenshot"))
+        self.assertFalse(is_screenshot_request("what's on my screen"))
+
+        photos_sent: list[tuple[bytes, str]] = []
+
+        class PhotoMessage:
+            def __init__(self, text: str) -> None:
+                self.text = text
+                self.replies: list[str] = []
+
+            async def reply_text(self, text: str, parse_mode=None, reply_markup=None) -> None:
+                self.replies.append(text)
+
+            async def reply_photo(self, photo, caption: str = "") -> None:
+                photos_sent.append((photo.read(), caption))
+
+        bridge = TelegramJarvisBridge(
+            allowed_user_ids=frozenset({12345}),
+            memory=self.memory,
+            client_tools=self.tools,
+            trace_logger=self.trace,
+            dry_run=False,
+            gemini_api_key="",
+            screenshot_capturer=lambda: (b"\xff\xd8FAKEPNG", "image/jpeg", 1920, 1080),
+            window_reader=lambda: {"title": "YouTube - Chrome", "process": "chrome.exe", "app_hint": "chrome"},
+        )
+        msg = PhotoMessage("Send me the screenshot of what's on my screen")
+        upd = SimpleNamespace(effective_user=SimpleNamespace(id=12345), message=msg)
+        asyncio.run(bridge.handle_text(upd, None))
+
+        self.assertEqual(len(photos_sent), 1)
+        self.assertEqual(photos_sent[0][0], b"\xff\xd8FAKEPNG")
+        self.assertIn("1920x1080", photos_sent[0][1])
+        self.assertIn("YouTube - Chrome", photos_sent[0][1])
+
+    def test_coordinate_backed_disambiguation_breaks_duplicate_close_loop(self) -> None:
+        from jarvis.pc.cursor_control import _set_last_disambiguation_matches
+
+        recorded_calls: list[dict[str, object]] = []
+
+        class FakeTools:
+            def is_registered(self, name: str) -> bool:
+                return name == "screen_cursor"
+
+            async def handle(self, name: str, params: dict[str, object]) -> str:
+                recorded_calls.append(dict(params))
+                if "x" in params and "y" in params:
+                    return f"Clicked '{params['target']}'. What's next?"
+                _set_last_disambiguation_matches(
+                    [
+                        {"label": "Close", "display_label": "Close (Button, top-left)", "x": 210, "y": 20},
+                        {"label": "Close", "display_label": "Close (Button, top-right)", "x": 1890, "y": 20},
+                    ]
+                )
+                return (
+                    "I found multiple matches for 'Close': "
+                    "'Close (Button, top-left)', 'Close (Button, top-right)'. Which one should I use?"
+                )
+
+        bridge = TelegramJarvisBridge(
+            allowed_user_ids=frozenset({12345}),
+            memory=self.memory,
+            client_tools=FakeTools(),
+            trace_logger=self.trace,
+            dry_run=False,
+            gemini_api_key="",
+        )
+        reply, markup = asyncio.run(
+            bridge._execute_tool_for_user(
+                user_id=12345,
+                tool_name="screen_cursor",
+                params={"target": "Close", "action": "click", "confirm": False},
+            )
+        )
+        self.assertIn("multiple matches", reply)
+        self.assertIsNotNone(markup)
+
+        # Replying '2' must forward exact (x=1890, y=20) instead of re-searching by label
+        reply2, markup2 = asyncio.run(bridge._route_and_respond(user_id=12345, text="2"))
+        self.assertIn("Clicked 'Close (Button, top-right)'", reply2)
+        self.assertIsNone(markup2)
+        self.assertEqual(recorded_calls[-1]["x"], 1890)
+        self.assertEqual(recorded_calls[-1]["y"], 20)
+
+    def test_close_tab_and_leave_fast_path_and_pronoun_autoplay_guard(self) -> None:
+        from jarvis.core.fast_path import route_fast_path
+        from jarvis.pc.pc_control import open_website
+
+        self.assertEqual(
+            route_fast_path("Close the current tab and leave"),
+            ("pc_control", {"action": "close_tab"}),
+        )
+        guard_msg = open_website("youtube_music", query="it", autoplay=True, dry_run=False)
+        self.assertIn("specify the exact song or video name", guard_msg.lower())
 
 
 if __name__ == "__main__":

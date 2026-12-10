@@ -21,8 +21,14 @@ import webbrowser
 
 from dotenv import load_dotenv
 
-from jarvis.core.tools import VALID_MODES
-from jarvis.core.trace import is_dry_run_enabled
+from jarvis.core.memory import JarvisMemory
+from jarvis.core.skill_registry import SkillRegistry
+from jarvis.core.task_orchestrator import (
+    TaskOrchestrator,
+    make_sync_client_tool_executor,
+)
+from jarvis.core.tools import VALID_MODES, create_client_tools
+from jarvis.core.trace import TraceLogger, is_dry_run_enabled
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 UI_HTML_PATH = Path(__file__).resolve().parent / "control_page.html"
@@ -279,10 +285,12 @@ class JarvisProcessManager:
         launcher_url: str | None = None,
         launcher_token: str | None = None,
         popen_factory: Callable[..., Any] | None = None,
+        memory_path: Path | None = None,
     ) -> None:
         self.project_root = Path(project_root)
         self.logs_dir = Path(logs_dir) if logs_dir else (self.project_root / "logs")
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.memory_path = Path(memory_path) if memory_path else (self.project_root / "data" / "memory.db")
         self.python_executable = (
             Path(python_executable) if python_executable else resolve_venv_python(self.project_root)
         )
@@ -566,6 +574,107 @@ class JarvisProcessManager:
             combined.append({"ts": "tg", "source": "telegram.log", "message": line})
         return combined[-max(1, min(limit, MAX_LOG_LINES)) :]
 
+    def list_task_plans(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Read recent System-2 task plans from the single authoritative SQLite store."""
+        if not self.memory_path.exists():
+            return []
+        with JarvisMemory(self.memory_path) as mem:
+            return mem.list_task_plans(limit=limit)
+
+    def _skill_registry(self) -> SkillRegistry:
+        return SkillRegistry(self.memory_path.parent / "skills")
+
+    def list_skills(self) -> dict[str, list[dict[str, Any]]]:
+        """Read active and pending learned skills from the single authoritative SkillRegistry."""
+        reg = self._skill_registry()
+        listing = reg.list_skills(mode="all", include_pending=True)
+        return {
+            "active": [s.to_dict() for s in listing["active"]],
+            "pending": [s.to_dict() for s in listing["pending"]],
+        }
+
+    def approve_skill(self, slug: str, *, version: int | None = None) -> dict[str, Any]:
+        """Atomically approve a pending learned skill from the Control UI."""
+        reg = self._skill_registry()
+        try:
+            ok, msg, manifest = reg.approve(slug, version=version)
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc), "skill": None}
+        self._log("skills", msg)
+        return {"ok": ok, "message": msg, "skill": manifest.to_dict() if manifest else None}
+
+    def reject_skill(self, slug: str) -> dict[str, Any]:
+        """Atomically reject a pending learned skill from the Control UI."""
+        reg = self._skill_registry()
+        try:
+            ok, msg = reg.reject(slug)
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc)}
+        self._log("skills", msg)
+        return {"ok": ok, "message": msg}
+
+    def approve_task_plan(
+        self,
+        plan_id: int | str,
+        *,
+        approval_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically approve and execute a pending System-2 task plan from the Control UI."""
+        if not self.memory_path.exists():
+            return {"ok": False, "message": "No task plans exist yet."}
+        with JarvisMemory(self.memory_path) as mem:
+            existing = mem.get_task_plan(plan_id)
+            if existing is None:
+                return {"ok": False, "message": f"No task plan matched '{plan_id}'."}
+            plan_mode = str(existing.get("mode") or self.mode).strip().lower()
+            if plan_mode not in VALID_MODES:
+                plan_mode = self.mode
+            trace_logger = TraceLogger(self.logs_dir / "trace.jsonl")
+            orch = TaskOrchestrator(
+                memory=mem,
+                trace_logger=trace_logger,
+                dry_run=self.dry_run,
+            )
+            client_tools = create_client_tools(
+                mem,
+                trace_logger=trace_logger,
+                dry_run=self.dry_run,
+                mode=plan_mode,
+                text_mode=True,
+                orchestrator=orch,
+            )
+            try:
+                executor = make_sync_client_tool_executor(client_tools)
+                ok, msg, updated = orch.approve_and_execute(
+                    plan_id,
+                    tool_executor=executor,
+                    approval_token=approval_token,
+                )
+            finally:
+                client_tools.stop()
+        self._log("plans", msg)
+        return {"ok": ok, "message": msg, "plan": updated}
+
+    def reject_task_plan(
+        self,
+        plan_id: int | str,
+        *,
+        reason: str = "Rejected from Control UI",
+    ) -> dict[str, Any]:
+        """Atomically reject a pending System-2 task plan from the Control UI."""
+        if not self.memory_path.exists():
+            return {"ok": False, "message": "No task plans exist yet."}
+        with JarvisMemory(self.memory_path) as mem:
+            trace_logger = TraceLogger(self.logs_dir / "trace.jsonl")
+            orch = TaskOrchestrator(
+                memory=mem,
+                trace_logger=trace_logger,
+                dry_run=self.dry_run,
+            )
+            ok, msg, updated = orch.reject_plan(plan_id, reason=reason)
+        self._log("plans", msg)
+        return {"ok": ok, "message": msg, "plan": updated}
+
 
 def create_launcher_server(
     manager: JarvisProcessManager,
@@ -659,6 +768,18 @@ def create_launcher_server(
                 self._send_json({"logs": manager.recent_logs()})
                 return
 
+            if path == "/api/plans":
+                if not self._require_token():
+                    return
+                self._send_json({"ok": True, "plans": manager.list_task_plans()})
+                return
+
+            if path == "/api/skills":
+                if not self._require_token():
+                    return
+                self._send_json({"ok": True, "skills": manager.list_skills()})
+                return
+
             self._send_json({"ok": False, "message": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
@@ -666,7 +787,13 @@ def create_launcher_server(
                 return
 
             path = self.path.split("?", 1)[0]
-            if path != "/api/action":
+            if path not in (
+                "/api/action",
+                "/api/plans/approve",
+                "/api/plans/reject",
+                "/api/skills/approve",
+                "/api/skills/reject",
+            ):
                 self._send_json({"ok": False, "message": "Not found"}, status=HTTPStatus.NOT_FOUND)
                 return
 
@@ -689,6 +816,38 @@ def create_launcher_server(
 
             if not isinstance(body, dict):
                 self._send_json({"ok": False, "message": "JSON object expected."}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/plans/approve":
+                pid = str(body.get("plan_id") or "").strip()
+                tok = str(body.get("approval_token") or "").strip() or None
+                result = manager.approve_task_plan(pid, approval_token=tok)
+                code = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(result, status=code)
+                return
+
+            if path == "/api/plans/reject":
+                pid = str(body.get("plan_id") or "").strip()
+                reason = str(body.get("reason") or "Rejected from Control UI").strip()
+                result = manager.reject_task_plan(pid, reason=reason)
+                code = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(result, status=code)
+                return
+
+            if path == "/api/skills/approve":
+                slug = str(body.get("name") or body.get("slug") or "").strip()
+                raw_v = body.get("version")
+                ver = int(raw_v) if isinstance(raw_v, int) or (isinstance(raw_v, str) and raw_v.isdigit()) else None
+                result = manager.approve_skill(slug, version=ver)
+                code = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(result, status=code)
+                return
+
+            if path == "/api/skills/reject":
+                slug = str(body.get("name") or body.get("slug") or "").strip()
+                result = manager.reject_skill(slug)
+                code = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(result, status=code)
                 return
 
             result = manager.handle_action(

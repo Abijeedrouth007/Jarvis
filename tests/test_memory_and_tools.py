@@ -83,11 +83,9 @@ class TestClientTools(unittest.TestCase):
     @patch("jarvis.core.tools.add_google_task", side_effect=RuntimeError("offline in unit test"))
     def test_all_expected_tools_registered_and_callable(self, *_mocks) -> None:
         expected = [
-            "save_note",
-            "get_notes",
-            "add_task",
-            "complete_task",
-            "get_schedule",
+            "manage_notes",
+            "manage_tasks",
+            "manage_calendar",
             "set_preference",
             "get_current_time",
         ]

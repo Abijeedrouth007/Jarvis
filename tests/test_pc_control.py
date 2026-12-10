@@ -55,7 +55,7 @@ class TestPCControl(unittest.TestCase):
 
         lines = self.trace_path.read_text(encoding="utf-8").strip().splitlines()
         entry = json.loads(lines[-1])
-        self.assertEqual(entry["tool"], "open_app")
+        self.assertEqual(entry["tool"], "open_target")
         self.assertTrue(entry["dry_run"])
         self.assertIn("[DRY RUN]", entry["output"])
 
@@ -259,6 +259,17 @@ class TestPCControl(unittest.TestCase):
             live_out = asyncio.run(self.live_tools.handle("pc_control", {"action": "show_desktop"}))
             self.assertEqual(live_out, "Minimized all windows.")
             mock_min.assert_called_once()
+
+    def test_minimize_window_dry_run_and_live(self) -> None:
+        with patch("jarvis.pc.pc_control._default_minimize_window") as mock_win_min:
+            dry_out = asyncio.run(self.dry_tools.handle("pc_control", {"action": "minimize_window"}))
+            self.assertIn("[DRY RUN]", dry_out)
+            self.assertIn("minimize the active window", dry_out.lower())
+            mock_win_min.assert_not_called()
+
+            live_out = asyncio.run(self.live_tools.handle("pc_control", {"action": "minimize_window"}))
+            self.assertEqual(live_out, "Minimized the active window.")
+            mock_win_min.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -337,16 +337,18 @@ class WebSearchUpgradeTests(unittest.TestCase):
         tools_daily = create_client_tools(self.memory, dry_run=True, mode="daily", text_mode=True)
         tools_pc = create_client_tools(self.memory, dry_run=True, mode="pc", text_mode=True)
         try:
-            self.assertEqual(len(tools_all.tools), 21)
-            self.assertEqual(len(tools_daily.tools), 14)
-            self.assertEqual(len(tools_pc.tools), 9)
+            from evals import DAILY_ONLY_TOOLS, PC_ONLY_TOOLS, SHARED_TOOLS
+
+            self.assertEqual(set(tools_all.tools.keys()), DAILY_ONLY_TOOLS | PC_ONLY_TOOLS | SHARED_TOOLS)
+            self.assertEqual(set(tools_daily.tools.keys()), DAILY_ONLY_TOOLS | SHARED_TOOLS)
+            self.assertEqual(set(tools_pc.tools.keys()), PC_ONLY_TOOLS | SHARED_TOOLS)
             self.assertIn("web_search", tools_daily.tools)
-            self.assertNotIn("open_website", tools_daily.tools)
-            self.assertIn("open_website", tools_pc.tools)
+            self.assertNotIn("open_target", tools_daily.tools)
+            self.assertIn("open_target", tools_pc.tools)
             self.assertNotIn("web_search", tools_pc.tools)
-            self.assertIn("open_website", BLOCKING_TOOLS)
+            self.assertIn("open_target", BLOCKING_TOOLS)
             decls = build_gemini_tool_declarations(tools_all)
-            self.assertEqual(len(decls), 21)
+            self.assertEqual({d.name for d in decls}, DAILY_ONLY_TOOLS | PC_ONLY_TOOLS | SHARED_TOOLS)
         finally:
             tools_all.stop()
             tools_daily.stop()

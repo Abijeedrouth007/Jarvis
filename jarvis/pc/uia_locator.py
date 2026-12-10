@@ -197,6 +197,66 @@ _PHRASE_SYNONYMS: tuple[tuple[tuple[str, ...], frozenset[str], frozenset[str]], 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _MIN_MATCH_SCORE = 75
 _AMBIGUITY_SCORE_WINDOW = 5
+_MAX_AMBIGUITY_OPTIONS = 3
+
+# Non-actionable structural UIA containers that should not hijack click/hover targets
+# (e.g., Chrome's Window/Document title matching a YouTube search query instead of the video)
+_NON_ACTIONABLE_CONTAINER_TYPES = frozenset(
+    {
+        "Window",
+        "Pane",
+        "Document",
+        "TitleBar",
+        "ScrollBar",
+        "StatusBar",
+        "Separator",
+        "Group",
+    }
+)
+
+# Interactive control types that deserve a slight tie-breaking boost over passive text
+_INTERACTIVE_CONTROL_TYPES = frozenset(
+    {
+        "Button",
+        "SplitButton",
+        "Hyperlink",
+        "MenuItem",
+        "TabItem",
+        "Edit",
+        "ComboBox",
+        "CheckBox",
+        "RadioButton",
+        "ListItem",
+        "TreeItem",
+        "DataItem",
+    }
+)
+
+# Positional / web-content keywords that Windows UIA cannot reliably resolve inside
+# deep browser DOMs (max_nodes=400) — hand straight off to Vision instead of false-matching tab titles
+_VISUAL_OR_ORDINAL_TOKENS = frozenset(
+    {
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "1st",
+        "2nd",
+        "3rd",
+        "video",
+        "thumbnail",
+        "result",
+        "results",
+        "song",
+        "track",
+        "card",
+        "banner",
+        "image",
+        "picture",
+        "photo",
+    }
+)
 
 # Thread-safe module-level guard for comtypes.client.GetModule("UIAutomationCore.dll")
 _UIA_MODULE_LOCK = threading.Lock()
@@ -539,6 +599,72 @@ def _extract_query_profile(target: str) -> tuple[str, list[str], set[str], set[s
     return norm, core_tokens, preferred_types, synonym_tokens
 
 
+def _position_hint(x: int, y: int) -> str:
+    """Compact human-readable screen-region hint for differentiating duplicate UIA labels."""
+    v = "top" if y < 220 else ("bottom" if y > 820 else "mid")
+    h = "left" if x < 550 else ("right" if x > 1350 else "center")
+    return f"{v}-{h}"
+
+
+def _extract_spatial_hints(all_tokens: list[str]) -> tuple[str | None, str | None]:
+    """Extract unambiguous vertical ('top'|'mid'|'bottom') and horizontal ('left'|'center'|'right') hints."""
+    token_set = set(all_tokens)
+    v_matches: set[str] = set()
+    if token_set & {"top", "upper"}:
+        v_matches.add("top")
+    if token_set & {"bottom", "lower"}:
+        v_matches.add("bottom")
+    if token_set & {"mid", "middle"}:
+        v_matches.add("mid")
+    v_hint = next(iter(v_matches)) if len(v_matches) == 1 else None
+
+    h_matches: set[str] = set()
+    if token_set & {"left", "leftmost"}:
+        h_matches.add("left")
+    if token_set & {"right", "rightmost"}:
+        h_matches.add("right")
+    if token_set & {"center", "centre"}:
+        h_matches.add("center")
+    h_hint = next(iter(h_matches)) if len(h_matches) == 1 else None
+
+    return v_hint, h_hint
+
+
+def _format_disambiguation_labels(candidates: list[UIAElementSnapshot]) -> list[str]:
+    """Attach concise context (source/type/position) when candidate names collide."""
+    name_counts: dict[str, int] = {}
+    for elem in candidates:
+        key = elem.name.strip().lower()
+        name_counts[key] = name_counts.get(key, 0) + 1
+
+    labels: list[str] = []
+    used: set[str] = set()
+    for elem in candidates:
+        base = elem.name.strip()
+        key = base.lower()
+        if name_counts.get(key, 0) <= 1 and len(candidates) == 1:
+            labels.append(base)
+            continue
+
+        # Add compact qualifier when multiple candidates exist or names collide
+        if name_counts.get(key, 0) > 1:
+            cx, cy = elem.center
+            region = _position_hint(cx, cy)
+            qual = f"{elem.control_type}, {region}" if elem.source_root == "foreground" else f"{elem.source_root}, {region}"
+            label = f"{base} ({qual})"
+        elif elem.source_root != "foreground":
+            label = f"{base} ({elem.source_root})"
+        else:
+            label = base
+
+        if label in used:
+            cx, cy = elem.center
+            label = f"{base} ({cx},{cy})"
+        used.add(label)
+        labels.append(label)
+    return labels
+
+
 def score_and_match_elements(
     target: str,
     elements: list[UIAElementSnapshot],
@@ -556,6 +682,20 @@ def score_and_match_elements(
         }
 
     norm_query, core_tokens, preferred_types, synonym_tokens = _extract_query_profile(cleaned_target)
+    all_query_token_list = _tokenize(norm_query)
+    all_query_tokens = set(all_query_token_list)
+    v_hint, h_hint = _extract_spatial_hints(all_query_token_list)
+
+    # Bypass UIA for visual/ordinal/web-content queries (e.g. "first video result")
+    # so Chrome tab/window titles don't falsely match and block Vision fallback.
+    if all_query_tokens & _VISUAL_OR_ORDINAL_TOKENS:
+        return {
+            "status": "not_found",
+            "matches": [],
+            "reason": "Target describes positional or visual web content; falling back to vision.",
+            "locator": "uia",
+        }
+
     if not core_tokens and not synonym_tokens:
         return {
             "status": "not_found",
@@ -564,11 +704,16 @@ def score_and_match_elements(
             "locator": "uia",
         }
 
+    explicit_desktop = "desktop" in all_query_tokens
+    explicit_taskbar = "taskbar" in all_query_tokens
     visibility_check = desktop_visibility_checker or _is_desktop_point_visible
     scored: list[tuple[int, UIAElementSnapshot]] = []
 
     for elem in elements:
         if elem.is_offscreen or elem.width <= 0 or elem.height <= 0:
+            continue
+        # Skip non-actionable structural containers unless explicitly hinted
+        if elem.control_type in _NON_ACTIONABLE_CONTAINER_TYPES and elem.control_type not in preferred_types:
             continue
         norm_name = " ".join(elem.name.strip().lower().split())
         if not norm_name:
@@ -616,8 +761,16 @@ def score_and_match_elements(
         total_score = base_score
         if preferred_types and elem.control_type in preferred_types:
             total_score += 5
-        if elem.source_root == "foreground":
+        if elem.control_type in _INTERACTIVE_CONTROL_TYPES:
             total_score += 2
+        if elem.source_root == "foreground":
+            total_score += 4
+        if v_hint is not None or h_hint is not None:
+            cand_v, cand_h = _position_hint(*elem.center).split("-", 1)
+            if v_hint is not None and cand_v == v_hint:
+                total_score += 8
+            if h_hint is not None and cand_h == h_hint:
+                total_score += 8
 
         if total_score < _MIN_MATCH_SCORE:
             continue
@@ -638,10 +791,17 @@ def score_and_match_elements(
             "locator": "uia",
         }
 
+    # Foreground-first dominance: if the active foreground window already has matches,
+    # don't pollute options with background desktop/taskbar shortcuts unless explicitly asked.
+    if not explicit_desktop and not explicit_taskbar:
+        fg_scored = [pair for pair in scored if pair[1].source_root == "foreground"]
+        if fg_scored:
+            scored = fg_scored
+
     scored.sort(key=lambda pair: (-pair[0], pair[1].source_root != "foreground", len(pair[1].name)))
     top_score = scored[0][0]
 
-    # Deduplicate near-identical coordinates (within 8px)
+    # Deduplicate near-identical coordinates (within 8px) and cap to _MAX_AMBIGUITY_OPTIONS
     top_candidates: list[UIAElementSnapshot] = []
     for score, elem in scored:
         if top_score - score > _AMBIGUITY_SCORE_WINDOW:
@@ -650,19 +810,21 @@ def score_and_match_elements(
         if any(abs(cx - prev.center[0]) <= 8 and abs(cy - prev.center[1]) <= 8 for prev in top_candidates):
             continue
         top_candidates.append(elem)
-        if len(top_candidates) >= 5:
+        if len(top_candidates) >= _MAX_AMBIGUITY_OPTIONS:
             break
 
+    display_labels = _format_disambiguation_labels(top_candidates)
     matches = [
         {
             "label": elem.name,
+            "display_label": disp_label,
             "x": elem.center[0],
             "y": elem.center[1],
             "risk": "safe",
             "control_type": elem.control_type,
             "source": elem.source_root,
         }
-        for elem in top_candidates
+        for elem, disp_label in zip(top_candidates, display_labels)
     ]
 
     if len(matches) > 1:

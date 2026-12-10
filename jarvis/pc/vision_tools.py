@@ -323,6 +323,68 @@ def _read_windows_clipboard() -> str:
         user32.CloseClipboard()
 
 
+def write_windows_clipboard(text: str) -> None:
+    """Write plain Unicode text to the Windows clipboard via pure ctypes (CF_UNICODETEXT)."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows clipboard writing is only available on Windows.")
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.restype = ctypes.c_void_p
+
+    gmem_moveable = 0x0002
+    encoded = (str(text) + "\x00").encode("utf-16-le")
+    byte_len = len(encoded)
+
+    opened = False
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.03)
+    if not opened:
+        raise RuntimeError("Could not open Windows clipboard (locked by another app).")
+
+    hmem = None
+    try:
+        if not user32.EmptyClipboard():
+            raise RuntimeError("EmptyClipboard failed.")
+        hmem = kernel32.GlobalAlloc(gmem_moveable, byte_len)
+        if not hmem:
+            raise RuntimeError("GlobalAlloc failed for clipboard text.")
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            raise RuntimeError("GlobalLock failed for clipboard text.")
+        try:
+            ctypes.memmove(ptr, encoded, byte_len)
+        finally:
+            kernel32.GlobalUnlock(hmem)
+        if not user32.SetClipboardData(_CF_UNICODETEXT, hmem):
+            raise RuntimeError("SetClipboardData failed.")
+        hmem = None  # Ownership transferred to Windows clipboard
+    finally:
+        if hmem:
+            kernel32.GlobalFree(hmem)
+        user32.CloseClipboard()
+
+
 def _read_clipboard_raw(*, clipboard_reader: ClipboardReader | None = None) -> tuple[str | None, str | None]:
     """Return (text_or_none, error_message_or_none) without raising."""
     reader = clipboard_reader or _read_windows_clipboard

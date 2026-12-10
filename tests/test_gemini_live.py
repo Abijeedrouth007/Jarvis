@@ -72,13 +72,15 @@ class TestGeminiLiveConfigAndIsolation(unittest.TestCase):
             # Critical gemini-4-live safeguard: thinking_config / thinking_level must be omitted
             self.assertIsNone(cfg.thinking_config)
 
+            from evals import DAILY_ONLY_TOOLS, PC_ONLY_TOOLS, SHARED_TOOLS
+
             decls = {d.name: d for d in cfg.tools[0].function_declarations}
-            self.assertEqual(len(decls), 21)
+            self.assertEqual(set(decls.keys()), DAILY_ONLY_TOOLS | PC_ONLY_TOOLS | SHARED_TOOLS)
             self.assertIn("screen_cursor", BLOCKING_TOOLS)
             self.assertIn("screen_cursor", decls)
             self.assertEqual(decls["screen_cursor"].behavior, types.Behavior.BLOCKING)
             sc_props = set(decls["screen_cursor"].parameters.properties.keys())
-            self.assertEqual(sc_props, {"target", "action", "confirm"})
+            self.assertEqual(sc_props, {"target", "action", "text", "refine", "press_enter", "confirm"})
             for gated_name in BLOCKING_TOOLS:
                 self.assertIn(gated_name, decls)
                 self.assertEqual(decls[gated_name].behavior, types.Behavior.BLOCKING)
@@ -92,12 +94,12 @@ class TestGeminiLiveConfigAndIsolation(unittest.TestCase):
             daily_names = {d.name for d in build_gemini_tool_declarations(daily_tools)}
             pc_names = {d.name for d in build_gemini_tool_declarations(pc_tools)}
 
-            self.assertEqual(len(daily_names), 14)
-            self.assertEqual(len(pc_names), 9)
+            from evals import DAILY_ONLY_TOOLS, PC_ONLY_TOOLS, SHARED_TOOLS
+
+            self.assertEqual(daily_names, DAILY_ONLY_TOOLS | SHARED_TOOLS)
+            self.assertEqual(pc_names, PC_ONLY_TOOLS | SHARED_TOOLS)
             for pc_only in (
-                "open_app",
-                "open_folder",
-                "open_website",
+                "open_target",
                 "pc_control",
                 "read_clipboard",
                 "ask_screen",
@@ -105,7 +107,7 @@ class TestGeminiLiveConfigAndIsolation(unittest.TestCase):
             ):
                 self.assertNotIn(pc_only, daily_names)
                 self.assertIn(pc_only, pc_names)
-            for daily_only in ("save_note", "add_task", "delete_calendar_event", "web_search"):
+            for daily_only in ("manage_notes", "manage_tasks", "manage_calendar", "web_search", "trigger_n8n_automation"):
                 self.assertNotIn(daily_only, pc_names)
                 self.assertIn(daily_only, daily_names)
         finally:
@@ -293,6 +295,99 @@ class TestGeminiLiveRuntimeBehavior(unittest.TestCase):
         asyncio.run(runner.handle_tool_call(fake_session, tool_call))
         self.assertEqual(paused_during_tool, [True])
         self.assertFalse(wd.is_paused)
+
+    def test_live_session_survives_multiple_turns_until_stop_event(self) -> None:
+        """Verify _run_live_session_async loops session.receive() across turns instead of exiting after turn 1."""
+        import threading
+        from contextlib import asynccontextmanager
+        from jarvis.channels import gemini_live as gl
+
+        turns_delivered = 0
+        stop_evt = threading.Event()
+        turn_messages = [
+            SimpleNamespace(
+                session_resumption_update=None,
+                server_content=SimpleNamespace(
+                    interrupted=False,
+                    input_transcription=SimpleNamespace(text="First command"),
+                    output_transcription=SimpleNamespace(text="Done first."),
+                    model_turn=None,
+                    turn_complete=True,
+                ),
+                tool_call=None,
+            ),
+            SimpleNamespace(
+                session_resumption_update=None,
+                server_content=SimpleNamespace(
+                    interrupted=False,
+                    input_transcription=SimpleNamespace(text="Second command"),
+                    output_transcription=SimpleNamespace(text="Done second."),
+                    model_turn=None,
+                    turn_complete=True,
+                ),
+                tool_call=None,
+            ),
+        ]
+
+        class FakeSession:
+            async def receive(self):
+                nonlocal turns_delivered
+                if turns_delivered < len(turn_messages):
+                    msg = turn_messages[turns_delivered]
+                    turns_delivered += 1
+                    yield msg
+                    if turns_delivered >= len(turn_messages):
+                        stop_evt.set()
+                    return
+
+            async def send_realtime_input(self, **kwargs):
+                return None
+
+            async def send_tool_response(self, **kwargs):
+                return None
+
+        @asynccontextmanager
+        async def fake_connect(**kwargs):
+            yield FakeSession()
+
+        fake_client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=fake_connect)))
+        fake_genai = SimpleNamespace(Client=lambda **kwargs: fake_client)
+
+        class DummyBridge:
+            def start(self, loop, mic_queue):
+                return None
+
+            def stop(self):
+                return None
+
+            def enqueue_output(self, data):
+                return None
+
+            def flush_output(self):
+                return 0
+
+        with (
+            patch.object(gl, "_import_genai", return_value=(fake_genai, MagicMock())),
+            patch.object(gl, "build_live_connect_config", return_value=MagicMock()),
+            patch.object(gl, "LiveAudioBridge", return_value=DummyBridge()),
+        ):
+            asyncio.run(
+                gl._run_live_session_async(
+                    api_key="AIza_fake",
+                    model="gemini-4-live",
+                    voice_name="Charon",
+                    system_prompt="test",
+                    client_tools=self.tools,
+                    trace_logger=self.trace,
+                    dry_run=True,
+                    mode="all",
+                    screen_enabled=False,
+                    stop_event=stop_evt,
+                    play_chime=False,
+                )
+            )
+
+        self.assertEqual(turns_delivered, 2)
 
 
 if __name__ == "__main__":

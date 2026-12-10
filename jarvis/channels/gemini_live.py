@@ -25,70 +25,79 @@ OUTPUT_BLOCKSIZE = 1200  # 50ms @ 24kHz
 # State-changing, gated, and vision tools that MUST run BLOCKING so Gemini waits for real tool output.
 BLOCKING_TOOLS: frozenset[str] = frozenset(
     {
-        "save_note",
-        "delete_note",
-        "add_task",
-        "complete_task",
+        "manage_notes",
+        "manage_tasks",
+        "manage_calendar",
+        "open_target",
         "set_preference",
-        "add_calendar_event",
-        "reschedule_calendar_event",
-        "delete_calendar_event",
-        "open_app",
-        "open_folder",
-        "open_website",
         "pc_control",
         "read_clipboard",
         "ask_screen",
         "screen_cursor",
+        "delegate_task",
+        "manage_task_plan",
+        "manage_skills",
+        "trigger_n8n_automation",
     }
 )
 
 # Tool parameter schemas matching tools.py handlers (only active --mode tools are registered).
 TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
-    "save_note": {
-        "description": "Save a durable or ephemeral note into persistent memory.",
+    "manage_notes": {
+        "description": "Save, search/list, or delete notes in persistent memory.",
         "properties": {
-            "content": {"type": "STRING", "description": "Note text to remember."},
+            "action": {"type": "STRING", "description": "One of: 'save', 'get', or 'delete'."},
+            "content": {"type": "STRING", "description": "Note text to remember (for action='save')."},
+            "query": {"type": "STRING", "description": "Search query or note ID (for action='get' or 'delete')."},
             "durability": {
                 "type": "STRING",
-                "description": "Either 'durable' (default) or 'ephemeral' (24h TTL).",
+                "description": "Either 'durable' (default) or 'ephemeral' (24h TTL, for action='save').",
             },
         },
-        "required": ["content"],
+        "required": ["action"],
     },
-    "get_notes": {
-        "description": "Search or list saved notes using BM25 full-text search.",
+    "manage_tasks": {
+        "description": "Add, complete, or list pending tasks (synced with Google Tasks when authorized).",
         "properties": {
-            "query": {"type": "STRING", "description": "Optional search query."},
+            "action": {"type": "STRING", "description": "One of: 'add', 'complete', or 'list'."},
+            "title": {"type": "STRING", "description": "Task title or substring (for action='add' or 'complete')."},
+            "due_time": {"type": "STRING", "description": "Optional due time (for action='add')."},
         },
-        "required": [],
+        "required": ["action"],
     },
-    "delete_note": {
-        "description": "Delete a saved note by numeric ID or keyword.",
+    "manage_calendar": {
+        "description": (
+            "Manage Google Calendar events: 'add' (with phone popup reminder), 'get' (list upcoming), "
+            "'reschedule', or 'delete' (always call with confirm=false first for delete)."
+        ),
         "properties": {
-            "query": {"type": "STRING", "description": "Note ID or matching text."},
+            "action": {"type": "STRING", "description": "One of: 'add', 'get', 'reschedule', or 'delete'."},
+            "title": {"type": "STRING", "description": "Event title or keyword."},
+            "start_time": {"type": "STRING", "description": "Natural start date/time (for action='add')."},
+            "new_start_time": {"type": "STRING", "description": "New start date/time (for action='reschedule')."},
+            "duration_minutes": {"type": "INTEGER", "description": "Duration in minutes."},
+            "reminder_minutes": {"type": "INTEGER", "description": "Popup reminder minutes before start."},
+            "days_ahead": {"type": "INTEGER", "description": "Days ahead to list (default 7, for action='get')."},
+            "description": {"type": "STRING", "description": "Optional notes."},
+            "confirm": {"type": "BOOLEAN", "description": "For delete: false first to preview, true only after user confirms."},
         },
-        "required": ["query"],
+        "required": ["action"],
     },
-    "add_task": {
-        "description": "Add a pending task (synced with Google Tasks when authorized).",
+    "open_target": {
+        "description": (
+            "Open an allowlisted Windows app (kind='app'), local folder (kind='folder', or list_only=true), "
+            "or HTTPS website (kind='website', with optional query/autoplay=true on youtube_music/youtube, "
+            "or confirm=false first to discover and save an unknown web app)."
+        ),
         "properties": {
-            "title": {"type": "STRING", "description": "Task title."},
-            "due_time": {"type": "STRING", "description": "Optional due time."},
+            "kind": {"type": "STRING", "description": "One of: 'app', 'folder', or 'website'."},
+            "name": {"type": "STRING", "description": "Allowlisted app, folder, or website alias (e.g. chrome, downloads, github, youtube_music)."},
+            "list_only": {"type": "BOOLEAN", "description": "For kind='folder': true to list files read-only instead of opening File Explorer."},
+            "query": {"type": "STRING", "description": "For kind='website': optional search or song query."},
+            "autoplay": {"type": "BOOLEAN", "description": "For kind='website': true to directly play top YouTube Music/YouTube result."},
+            "confirm": {"type": "BOOLEAN", "description": "For unknown websites: false first to preview, true only after user confirms."},
         },
-        "required": ["title"],
-    },
-    "complete_task": {
-        "description": "Mark a pending task as completed.",
-        "properties": {
-            "title": {"type": "STRING", "description": "Task title or substring."},
-        },
-        "required": ["title"],
-    },
-    "get_schedule": {
-        "description": "List pending tasks and local schedule items.",
-        "properties": {},
-        "required": [],
+        "required": ["kind", "name"],
     },
     "set_preference": {
         "description": "Save a user preference or PC shortcut key/value.",
@@ -118,75 +127,12 @@ TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
         },
         "required": ["query"],
     },
-    "add_calendar_event": {
-        "description": "Create a Google Calendar event with phone popup reminder.",
-        "properties": {
-            "title": {"type": "STRING", "description": "Event title."},
-            "start_time": {"type": "STRING", "description": "Natural start date/time."},
-            "duration_minutes": {"type": "INTEGER", "description": "Duration in minutes."},
-            "reminder_minutes": {"type": "INTEGER", "description": "Popup reminder minutes before start."},
-            "description": {"type": "STRING", "description": "Optional notes."},
-        },
-        "required": ["title", "start_time"],
-    },
-    "get_calendar_events": {
-        "description": "List upcoming Google Calendar events.",
-        "properties": {
-            "days_ahead": {"type": "INTEGER", "description": "Number of days ahead (default 7)."},
-        },
-        "required": [],
-    },
-    "reschedule_calendar_event": {
-        "description": "Move an existing Google Calendar event to a new start time.",
-        "properties": {
-            "title": {"type": "STRING", "description": "Event title or keyword."},
-            "new_start_time": {"type": "STRING", "description": "New start date/time."},
-            "duration_minutes": {"type": "INTEGER", "description": "Optional new duration in minutes."},
-        },
-        "required": ["title", "new_start_time"],
-    },
-    "delete_calendar_event": {
-        "description": "Delete a Google Calendar event. Always call with confirm=false first.",
-        "properties": {
-            "title": {"type": "STRING", "description": "Event title or keyword."},
-            "confirm": {"type": "BOOLEAN", "description": "Must be false to preview, true only after user confirms."},
-        },
-        "required": ["title"],
-    },
-    "open_app": {
-        "description": "Launch an allowlisted Windows application.",
-        "properties": {
-            "app_name": {"type": "STRING", "description": "Allowlisted app name or alias."},
-        },
-        "required": ["app_name"],
-    },
-    "open_folder": {
-        "description": "Open an allowlisted local folder in File Explorer, or list its non-sensitive files when list_only=true.",
-        "properties": {
-            "folder_name": {"type": "STRING", "description": "Allowlisted folder name or alias."},
-            "list_only": {"type": "BOOLEAN", "description": "Set true to list files read-only instead of opening File Explorer."},
-        },
-        "required": ["folder_name"],
-    },
-    "open_website": {
-        "description": (
-            "Open an allowlisted HTTPS website, auto-play a track on youtube_music/youtube (autoplay=true), "
-            "or discover an unknown web app's official https:// homepage (always call with confirm=false first, "
-            "then confirm=true after user agrees to open and save site.<alias>)."
-        ),
-        "properties": {
-            "site_name": {"type": "STRING", "description": "Website alias or web app name (e.g. youtube_music, youtube, google, github, figma)."},
-            "query": {"type": "STRING", "description": "Optional search or song query (e.g. 'Paaro Aditya Rikhari' on youtube_music)."},
-            "autoplay": {"type": "BOOLEAN", "description": "Set true to resolve and directly open the top YouTube Music/YouTube watch URL."},
-            "confirm": {"type": "BOOLEAN", "description": "For unknown web apps: false first to preview the official domain, true only after user confirms."},
-        },
-        "required": ["site_name"],
-    },
     "pc_control": {
         "description": (
             "Control Windows PC safely: status, set_volume (0-100), mute, unmute, "
-            "media_play_pause, media_next, media_prev, coding_mode, deep_work, wrap_up, minimize_all, lock_screen. "
-            "Always call with confirm=false first for lock_screen or volume > 80."
+            "media_play_pause, media_next, media_prev, coding_mode, deep_work, wrap_up, "
+            "minimize_window, minimize_all, close_window, close_tab, new_tab, lock_screen, or any allowlisted shortcut. "
+            "Always call with confirm=false first for close_window, lock_screen, or volume > 80."
         ),
         "properties": {
             "action": {"type": "STRING", "description": "PC control action name."},
@@ -212,18 +158,32 @@ TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
     },
     "screen_cursor": {
         "description": (
-            "Visually locate a UI element on screen and glide the cursor to click, double_click, "
-            "right_click, move (hover), scroll_up, or scroll_down. Always call with confirm=false "
+            "Visually locate a UI element on screen and click, double_click, right_click, move (hover), "
+            "scroll_up, scroll_down, copy text/prompt to clipboard ('copy'), or paste/enter text into a text area "
+            "('paste' / 'type'). Set refine=true to upgrade a rough idea into a high-quality prompt via Jarvis's LLM router "
+            "before copying/pasting, and press_enter=true to submit after pasting. Always call with confirm=false "
             "first for destructive targets (Delete, Send, Purchase, Shutdown, Uninstall, Format)."
         ),
         "properties": {
             "target": {
                 "type": "STRING",
-                "description": "Visual description of the UI element on screen (optional for scroll_up/scroll_down).",
+                "description": "Visual description of the UI element on screen (optional for scroll_up/scroll_down/copy, or for paste into the already-focused text box).",
             },
             "action": {
                 "type": "STRING",
-                "description": "Cursor action: click (default), double_click, right_click, move, scroll_up, or scroll_down.",
+                "description": "Action: click (default), double_click, right_click, move, scroll_up, scroll_down, copy, paste, or type.",
+            },
+            "text": {
+                "type": "STRING",
+                "description": "Text or prompt to copy to clipboard or paste into the target text area (optional for paste if clipboard already has the text).",
+            },
+            "refine": {
+                "type": "BOOLEAN",
+                "description": "Set true to send 'text' through Jarvis's LLM router to refine it into a high-quality prompt before copying/pasting.",
+            },
+            "press_enter": {
+                "type": "BOOLEAN",
+                "description": "Set true on paste/type to press Enter right after pasting.",
             },
             "confirm": {
                 "type": "BOOLEAN",
@@ -231,6 +191,98 @@ TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
             },
         },
         "required": [],
+    },
+    "delegate_task": {
+        "description": (
+            "Start an asynchronous System-2 deep planning job (powered by GLM-5.2 / multi-provider router) "
+            "for complex multi-step research, debugging, or automation. Returns immediately with a plan ID "
+            "and prepares a concise approval summary before executing any mutating actions."
+        ),
+        "properties": {
+            "goal": {"type": "STRING", "description": "The complex goal or multi-step task to plan."},
+            "context": {"type": "STRING", "description": "Optional untrusted extra context (snippets, logs)."},
+        },
+        "required": ["goal"],
+    },
+    "manage_skills": {
+        "description": (
+            "Diagnose recent errors, list, propose/upgrade from recent conversation, inspect, approve, reject, "
+            "run, rollback, or delete self-authored Jarvis skills. Always preview pending skills (confirm=false) "
+            "and only pass confirm=true for approve, rollback, delete, or mutating runs after explicit user approval."
+        ),
+        "properties": {
+            "action": {
+                "type": "STRING",
+                "description": "One of: diagnose, list, propose, inspect, approve, reject, run, rollback, delete.",
+            },
+            "name": {"type": "STRING", "description": "Skill slug or name (or optional file path for diagnose)."},
+            "goal": {"type": "STRING", "description": "Goal or upgrade instructions when proposing a skill."},
+            "tier": {"type": "STRING", "description": "Optional tier preference: 'auto', '1', or '2'."},
+            "args": {"type": "STRING", "description": "Optional JSON object string of arguments when running a skill."},
+            "confirm": {
+                "type": "BOOLEAN",
+                "description": "Explicit user confirmation for approve, rollback, delete, or mutating runs.",
+            },
+            "allow_network": {
+                "type": "BOOLEAN",
+                "description": "Whether a Tier 2 skill may make public HTTPS GET requests (default false).",
+            },
+        },
+        "required": ["action"],
+    },
+    "manage_task_plan": {
+        "description": (
+            "Check status, list, approve, or reject System-2 task plans. "
+            "Only pass action='approve' after reading the approval summary and getting explicit user confirmation."
+        ),
+        "properties": {
+            "action": {
+                "type": "STRING",
+                "description": "One of: 'list', 'pending', 'status', 'approve', 'reject'.",
+            },
+            "plan_id": {"type": "STRING", "description": "Optional numeric task plan ID."},
+            "reason": {"type": "STRING", "description": "Optional reason when rejecting a plan."},
+        },
+        "required": ["action"],
+    },
+    "trigger_n8n_automation": {
+        "description": (
+            "Trigger an n8n Automation Hub workflow: WhatsApp ('send_whatsapp'), Gmail ('draft_gmail', 'send_gmail', "
+            "'search_gmail' / 'summarize_unread'), Notion ('search_notion', 'save_notion_page'), Google Drive ('search_drive'), "
+            "or future workflows. Always call with confirm=false first for external sends ('send_whatsapp', 'send_gmail', or custom actions) "
+            "and only pass confirm=true after the user explicitly confirms."
+        ),
+        "properties": {
+            "action": {
+                "type": "STRING",
+                "description": "Action name routed by n8n: 'send_whatsapp', 'draft_gmail', 'send_gmail', 'search_gmail', 'search_notion', 'save_notion_page', 'search_drive', or custom.",
+            },
+            "to": {
+                "type": "STRING",
+                "description": "Recipient phone number (for WhatsApp, with country code or saved alias like 'self') or email address (for Gmail).",
+            },
+            "subject": {
+                "type": "STRING",
+                "description": "Email subject (for Gmail) or page title (for 'save_notion_page').",
+            },
+            "message": {
+                "type": "STRING",
+                "description": "Message, email body, or Notion page content.",
+            },
+            "query": {
+                "type": "STRING",
+                "description": "Search query for 'search_gmail' (e.g. 'is:unread'), 'search_notion', or 'search_drive'.",
+            },
+            "payload": {
+                "type": "STRING",
+                "description": "Optional JSON object string with extra fields for custom/future n8n actions.",
+            },
+            "confirm": {
+                "type": "BOOLEAN",
+                "description": "Must be false first for sends/custom actions; true only after explicit user confirmation.",
+            },
+        },
+        "required": ["action"],
     },
 }
 
@@ -714,9 +766,16 @@ async def _run_live_session_async(
                             await runner.send_screen_frame(session)
 
                     async def receiver() -> None:
-                        async for response in session.receive():
-                            await runner.process_server_message(session, response)
+                        while True:
                             if stop_event is not None and stop_event.is_set():
+                                break
+                            received_any = False
+                            async for response in session.receive():
+                                received_any = True
+                                await runner.process_server_message(session, response)
+                                if stop_event is not None and stop_event.is_set():
+                                    return
+                            if not received_any:
                                 break
 
                     tasks = [

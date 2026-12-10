@@ -94,6 +94,8 @@ BUILTIN_WEBSITES: dict[str, str] = {
     "gmail": "https://mail.google.com",
     "calendar": "https://calendar.google.com",
     "chatgpt": "https://chatgpt.com",
+    "gemini": "https://gemini.google.com/app",
+    "linkedin": "https://www.linkedin.com/feed/foryou/",
     "elevenlabs": "https://elevenlabs.io",
     "wikipedia": "https://en.wikipedia.org",
 }
@@ -241,6 +243,16 @@ def _default_minimize_all() -> None:
     user32.keybd_event(vk_d, 0, 0, 0)
     user32.keybd_event(vk_d, 0, keyeventf_keyup, 0)
     user32.keybd_event(vk_lwin, 0, keyeventf_keyup, 0)
+
+
+def _default_minimize_window() -> None:
+    """Minimize only the active foreground window via Win32 ShowWindow(SW_MINIMIZE)."""
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        raise RuntimeError("No active foreground window to minimize.")
+    sw_minimize = 6
+    user32.ShowWindow(hwnd, sw_minimize)
 
 
 _BROWSER_CTRL_VK_MAP: dict[str, tuple[int, str, str]] = {
@@ -854,6 +866,15 @@ def open_website(
         return f"Website '{matched_key}' has an invalid URL. Only https:// URLs are allowed."
 
     cleaned_query = " ".join(str(query or "").split())[:200]
+    _PRONOUN_AUTOPLAY_QUERIES = frozenset({"it", "this", "that", "song", "the song", "music", "video", "track"})
+    if cleaned_query and autoplay and matched_key in {"youtube_music", "youtube"}:
+        if cleaned_query.lower() in _PRONOUN_AUTOPLAY_QUERIES:
+            return (
+                "Please specify the exact song or video name you want to play "
+                "(e.g. 'play paaro by aditya rikhari on youtube music'), "
+                "or say 'click <item>' to play something already on screen."
+            )
+
     autoplay_title: str | None = None
     if cleaned_query and autoplay and matched_key in {"youtube_music", "youtube"}:
         watch_url, resolved_title = find_youtube_music_watch_url(
@@ -968,6 +989,7 @@ def pc_control(
     media_sender: Callable[[int], None] | None = None,
     screen_locker: Callable[[], None] | None = None,
     desktop_minimizer: Callable[[], None] | None = None,
+    window_minimizer: Callable[[], None] | None = None,
     hotkey_sender: Callable[[int], None] | None = None,
     combo_sender: Callable[[tuple[str, ...]], None] | None = None,
     launcher: Callable[[list[str]], None] | None = None,
@@ -988,6 +1010,7 @@ def pc_control(
     effective_media_sender = media_sender or _default_send_media_key
     effective_screen_locker = screen_locker or _default_lock_screen
     effective_desktop_minimizer = desktop_minimizer or _default_minimize_all
+    effective_window_minimizer = window_minimizer or _default_minimize_window
     effective_hotkey_sender = hotkey_sender or _default_send_ctrl_key
     effective_combo_sender = combo_sender or send_key_combo
     effective_launcher = launcher or _default_launch_process
@@ -1175,6 +1198,17 @@ def pc_control(
             action_fn=_run_browser_key,
         )
 
+    if normalized in {"minimize_window", "minimize_current_window", "minimize_active_window", "minimise_window"}:
+        def _run_minimize_window() -> str:
+            effective_window_minimizer()
+            return "Minimized the active window."
+
+        return _execute_guarded(
+            dry_run=dry_run,
+            description="minimize the active window",
+            action_fn=_run_minimize_window,
+        )
+
     if normalized in {"minimize_all", "show_desktop", "minimize_windows", "minimize"}:
         def _run_minimize() -> str:
             effective_desktop_minimizer()
@@ -1238,5 +1272,5 @@ def pc_control(
         f"Unknown PC control action '{action}'. "
         "Supported actions: status, set_volume, mute, unmute, "
         "media_play_pause, media_next, media_prev, coding_mode, deep_work, wrap_up, "
-        "minimize_all, lock_screen, list_shortcuts, or any allowlisted shortcut."
+        "minimize_window, minimize_all, close_window, lock_screen, list_shortcuts, or any allowlisted shortcut."
     )

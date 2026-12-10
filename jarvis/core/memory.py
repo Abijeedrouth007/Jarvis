@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 from typing import Any, Iterator
@@ -39,6 +40,30 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL,
     completed_at TEXT NULL
 );
+
+CREATE TABLE IF NOT EXISTS task_plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    approval_token TEXT NOT NULL UNIQUE,
+    mode TEXT NOT NULL DEFAULT 'all',
+    goal TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'drafting',
+    tainted INTEGER NOT NULL DEFAULT 0,
+    requires_approval INTEGER NOT NULL DEFAULT 1,
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    interaction_id TEXT NOT NULL DEFAULT '',
+    answer_summary TEXT NOT NULL DEFAULT '',
+    approval_summary TEXT NOT NULL DEFAULT '',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    policy_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_plans_status ON task_plans(status, id DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
     content,
@@ -579,6 +604,257 @@ class JarvisMemory:
             return "Custom PC shortcuts: none configured yet (using built-in allowlists)."
         formatted = "; ".join(f"{k}: {v}" for k, v in sorted(pc_prefs.items()))
         return f"Custom PC shortcuts: {formatted}."
+
+    # --- Authoritative System-2 Task Plans ---
+
+    @staticmethod
+    def _row_to_task_plan(row: sqlite3.Row) -> dict[str, Any]:
+        def _loads(raw: Any, fallback: Any) -> Any:
+            try:
+                parsed = json.loads(str(raw or ""))
+                return parsed if isinstance(parsed, type(fallback)) else fallback
+            except (ValueError, TypeError):
+                return fallback
+
+        return {
+            "id": int(row["id"]),
+            "approval_token": str(row["approval_token"]),
+            "mode": str(row["mode"]),
+            "goal": str(row["goal"]),
+            "status": str(row["status"]),
+            "tainted": bool(row["tainted"]),
+            "requires_approval": bool(row["requires_approval"]),
+            "provider": str(row["provider"] or ""),
+            "model": str(row["model"] or ""),
+            "interaction_id": str(row["interaction_id"] or ""),
+            "answer_summary": str(row["answer_summary"] or ""),
+            "approval_summary": str(row["approval_summary"] or ""),
+            "steps": _loads(row["steps_json"], []),
+            "policy": _loads(row["policy_json"], {}),
+            "result": _loads(row["result_json"], {}),
+            "error": str(row["error"] or ""),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "expires_at": str(row["expires_at"]),
+        }
+
+    def _expire_stale_plans_unlocked(self, conn: sqlite3.Connection) -> int:
+        now_iso = self._now_iso()
+        cur = conn.execute(
+            "UPDATE task_plans SET status = 'expired', updated_at = ? "
+            "WHERE status = 'pending_approval' AND expires_at <= ?;",
+            (now_iso, now_iso),
+        )
+        return int(cur.rowcount or 0)
+
+    def create_task_plan(
+        self,
+        goal: str,
+        *,
+        mode: str = "all",
+        tainted: bool = False,
+        ttl_secs: float = 900.0,
+    ) -> dict[str, Any]:
+        cleaned_goal = " ".join(str(goal or "").split())
+        if not cleaned_goal:
+            raise ValueError("Task plan goal cannot be empty.")
+        now = datetime.now()
+        now_iso = now.isoformat(timespec="seconds")
+        expires_iso = (now + timedelta(seconds=max(30.0, float(ttl_secs)))).isoformat(timespec="seconds")
+        token = secrets.token_urlsafe(12)
+        with self._write_tx() as conn:
+            self._expire_stale_plans_unlocked(conn)
+            cur = conn.execute(
+                "INSERT INTO task_plans("
+                "approval_token, mode, goal, status, tainted, requires_approval, "
+                "created_at, updated_at, expires_at"
+                ") VALUES (?, ?, ?, 'drafting', ?, 1, ?, ?, ?);",
+                (token, mode.strip().lower() or "all", cleaned_goal, 1 if tainted else 0, now_iso, now_iso, expires_iso),
+            )
+            plan_id = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM task_plans WHERE id = ?;", (plan_id,)).fetchone()
+            assert row is not None
+            return self._row_to_task_plan(row)
+
+    def update_task_plan(
+        self,
+        plan_id: int,
+        *,
+        status: str | None = None,
+        tainted: bool | None = None,
+        requires_approval: bool | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        interaction_id: str | None = None,
+        answer_summary: str | None = None,
+        approval_summary: str | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        policy: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+        ttl_secs: float | None = None,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = ["updated_at = ?"]
+        now = datetime.now()
+        params: list[Any] = [now.isoformat(timespec="seconds")]
+
+        if status is not None:
+            sets.append("status = ?")
+            params.append(str(status).strip().lower())
+        if tainted is not None:
+            sets.append("tainted = ?")
+            params.append(1 if tainted else 0)
+        if requires_approval is not None:
+            sets.append("requires_approval = ?")
+            params.append(1 if requires_approval else 0)
+        if provider is not None:
+            sets.append("provider = ?")
+            params.append(str(provider))
+        if model is not None:
+            sets.append("model = ?")
+            params.append(str(model))
+        if interaction_id is not None:
+            sets.append("interaction_id = ?")
+            params.append(str(interaction_id))
+        if answer_summary is not None:
+            sets.append("answer_summary = ?")
+            params.append(str(answer_summary))
+        if approval_summary is not None:
+            sets.append("approval_summary = ?")
+            params.append(str(approval_summary))
+        if steps is not None:
+            sets.append("steps_json = ?")
+            params.append(json.dumps(steps, ensure_ascii=False))
+        if policy is not None:
+            sets.append("policy_json = ?")
+            params.append(json.dumps(policy, ensure_ascii=False))
+        if result is not None:
+            sets.append("result_json = ?")
+            params.append(json.dumps(result, ensure_ascii=False))
+        if error is not None:
+            sets.append("error = ?")
+            params.append(str(error))
+        if ttl_secs is not None:
+            expires_iso = (now + timedelta(seconds=max(30.0, float(ttl_secs)))).isoformat(timespec="seconds")
+            sets.append("expires_at = ?")
+            params.append(expires_iso)
+
+        params.append(int(plan_id))
+        with self._write_tx() as conn:
+            conn.execute(f"UPDATE task_plans SET {', '.join(sets)} WHERE id = ?;", params)
+            row = conn.execute("SELECT * FROM task_plans WHERE id = ?;", (int(plan_id),)).fetchone()
+            return self._row_to_task_plan(row) if row is not None else None
+
+    def get_task_plan(self, identifier: int | str) -> dict[str, Any] | None:
+        raw = str(identifier).strip()
+        if not raw:
+            return None
+        with self._write_tx() as conn:
+            self._expire_stale_plans_unlocked(conn)
+            if raw.isdigit():
+                row = conn.execute("SELECT * FROM task_plans WHERE id = ?;", (int(raw),)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM task_plans WHERE approval_token = ?;", (raw,)
+                ).fetchone()
+            return self._row_to_task_plan(row) if row is not None else None
+
+    def list_task_plans(
+        self,
+        *,
+        statuses: tuple[str, ...] | list[str] | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(100, int(limit)))
+        with self._write_tx() as conn:
+            self._expire_stale_plans_unlocked(conn)
+            if statuses:
+                norm = [str(s).strip().lower() for s in statuses if str(s).strip()]
+                placeholders = ",".join("?" for _ in norm)
+                rows = conn.execute(
+                    f"SELECT * FROM task_plans WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT ?;",
+                    (*norm, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM task_plans ORDER BY id DESC LIMIT ?;",
+                    (safe_limit,),
+                ).fetchall()
+            return [self._row_to_task_plan(r) for r in rows]
+
+    def claim_task_plan_for_execution(
+        self,
+        identifier: int | str,
+        *,
+        approval_token: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Atomically claim a pending_approval plan for execution (prevents double-approval races)."""
+        raw = str(identifier).strip()
+        if not raw:
+            return None, "Please specify a task plan ID."
+        with self._write_tx() as conn:
+            self._expire_stale_plans_unlocked(conn)
+            if raw.isdigit():
+                row = conn.execute("SELECT * FROM task_plans WHERE id = ?;", (int(raw),)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM task_plans WHERE approval_token = ?;", (raw,)
+                ).fetchone()
+            if row is None:
+                return None, f"No task plan matched '{raw}'."
+            plan = self._row_to_task_plan(row)
+            if approval_token is not None and not secrets.compare_digest(
+                plan["approval_token"], str(approval_token).strip()
+            ):
+                return None, "Approval token mismatch."
+            status = plan["status"]
+            if status == "expired":
+                return None, f"Task plan #{plan['id']} has expired. Please re-run the request."
+            if status != "pending_approval":
+                return None, f"Task plan #{plan['id']} cannot be approved (current status: {status})."
+            now_iso = self._now_iso()
+            cur = conn.execute(
+                "UPDATE task_plans SET status = 'running', updated_at = ? "
+                "WHERE id = ? AND status = 'pending_approval';",
+                (now_iso, plan["id"]),
+            )
+            if (cur.rowcount or 0) != 1:
+                return None, f"Task plan #{plan['id']} was already claimed."
+            updated = conn.execute("SELECT * FROM task_plans WHERE id = ?;", (plan["id"],)).fetchone()
+            assert updated is not None
+            return self._row_to_task_plan(updated), "claimed"
+
+    def reject_task_plan(
+        self,
+        identifier: int | str,
+        *,
+        reason: str = "",
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Atomically reject/cancel a drafting or pending_approval plan."""
+        raw = str(identifier).strip()
+        if not raw:
+            return None, "Please specify a task plan ID."
+        with self._write_tx() as conn:
+            self._expire_stale_plans_unlocked(conn)
+            if raw.isdigit():
+                row = conn.execute("SELECT * FROM task_plans WHERE id = ?;", (int(raw),)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM task_plans WHERE approval_token = ?;", (raw,)
+                ).fetchone()
+            if row is None:
+                return None, f"No task plan matched '{raw}'."
+            plan = self._row_to_task_plan(row)
+            if plan["status"] not in {"drafting", "pending_approval"}:
+                return None, f"Task plan #{plan['id']} cannot be rejected (current status: {plan['status']})."
+            now_iso = self._now_iso()
+            conn.execute(
+                "UPDATE task_plans SET status = 'rejected', error = ?, updated_at = ? WHERE id = ?;",
+                (str(reason or "Rejected by user"), now_iso, plan["id"]),
+            )
+            updated = conn.execute("SELECT * FROM task_plans WHERE id = ?;", (plan["id"],)).fetchone()
+            assert updated is not None
+            return self._row_to_task_plan(updated), "rejected"
 
 
 def _split_sql_statements(sql: str) -> list[str]:

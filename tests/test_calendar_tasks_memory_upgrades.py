@@ -132,7 +132,7 @@ class TestCalendarTasksMemoryUpgrades(unittest.TestCase):
         self, mock_del: MagicMock, mock_resched: MagicMock
     ) -> None:
         self.memory.save_note("Delete me later")
-        for name in ("reschedule_calendar_event", "delete_calendar_event", "delete_note"):
+        for name in ("manage_calendar", "manage_notes"):
             self.assertTrue(self.client_tools.is_registered(name))
 
         async def run_new_tools() -> None:

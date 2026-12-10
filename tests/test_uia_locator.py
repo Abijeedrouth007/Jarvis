@@ -285,7 +285,9 @@ class UIALocatorTests(unittest.TestCase):
             t_all = create_client_tools(mem, trace_logger=self.trace, dry_run=True, mode="all", text_mode=True)
             t_daily = create_client_tools(mem, trace_logger=self.trace, dry_run=True, mode="daily", text_mode=True)
             try:
-                self.assertEqual(len(t_all.tools), 21)
+                from evals import DAILY_ONLY_TOOLS, PC_ONLY_TOOLS, SHARED_TOOLS
+
+                self.assertEqual(set(t_all.tools.keys()), DAILY_ONLY_TOOLS | PC_ONLY_TOOLS | SHARED_TOOLS)
                 self.assertNotIn("screen_cursor", t_daily.tools)
                 self.assertIn("screen_cursor", t_all.tools)
             finally:
@@ -293,6 +295,91 @@ class UIALocatorTests(unittest.TestCase):
                 t_daily.stop()
         finally:
             mem.close()
+
+    def test_uia_skips_containers_bypasses_visual_queries_and_prefers_foreground(self) -> None:
+        from jarvis.pc.cursor_control import screen_cursor
+        from jarvis.pc.uia_locator import score_and_match_elements
+
+        # 1. Visual/ordinal query ("first video result ...") bypasses UIA so Vision handles YouTube DOM
+        elements = [
+            UIAElementSnapshot("(38) paaro by aditya rikhari - YouTube", "TabItem", (10, 10, 260, 42), source_root="foreground"),
+            UIAElementSnapshot("(38) paaro by aditya rikhari - YouTube", "Document", (0, 80, 1920, 1080), source_root="foreground"),
+            UIAElementSnapshot("(38) paaro by aditya rikhari - YouTube - Google Chrome", "Window", (0, 0, 1920, 1080), source_root="foreground"),
+        ]
+        res_visual = score_and_match_elements("first video result Paaro Aditya Rikhari", elements)
+        self.assertEqual(res_visual["status"], "not_found")
+
+        # 2. Foreground Chrome button dominates over desktop shortcut with the same name
+        profile_elems = [
+            UIAElementSnapshot("Abhijith - Chrome", "ListItem", (30, 100, 110, 180), source_root="desktop"),
+            UIAElementSnapshot("Open Abhijith profile", "Button", (400, 300, 560, 380), source_root="foreground"),
+        ]
+        res_fg = score_and_match_elements(
+            "Abhijith",
+            profile_elems,
+            desktop_visibility_checker=lambda _x, _y: True,
+        )
+        self.assertEqual(res_fg["status"], "found")
+        self.assertEqual(res_fg["matches"][0]["source"], "foreground")
+        self.assertEqual(res_fg["matches"][0]["label"], "Open Abhijith profile")
+
+        # 3. Duplicate 'Close' buttons are capped to 3 and given distinct display labels
+        close_elems = [
+            UIAElementSnapshot("Close", "Button", (200 + i * 220, 10, 224 + i * 220, 34), source_root="foreground")
+            for i in range(5)
+        ]
+        res_close = score_and_match_elements("Close", close_elems)
+        self.assertEqual(res_close["status"], "ambiguous")
+        self.assertEqual(len(res_close["matches"]), 3)
+        disp = [m["display_label"] for m in res_close["matches"]]
+        self.assertEqual(len(set(disp)), 3)
+
+        # 4. Direct coordinate-backed execution skips UIA/Vision completely
+        moved: list[tuple[int, int]] = []
+        clicked: list[str] = []
+        out = screen_cursor(
+            target="Close (Button, top-right)",
+            action="click",
+            x=1890,
+            y=18,
+            dry_run=False,
+            uia_locator=lambda _t: (_ for _ in ()).throw(AssertionError("should not call UIA")),
+            vision_locator=lambda _t: (_ for _ in ()).throw(AssertionError("should not call Vision")),
+            mover=lambda mx, my: moved.append((mx, my)),
+            clicker=lambda act: clicked.append(act),
+            window_reader=lambda: {"title": "Chrome", "process": "chrome.exe", "app_hint": "chrome"},
+            settle_secs=0.0,
+        )
+        self.assertEqual(moved, [(1890, 18)])
+        self.assertEqual(clicked, ["click"])
+        self.assertIn("Clicked 'Close (Button, top-right)'", out)
+
+    def test_uia_spatial_hints_disambiguate_duplicate_close_buttons(self) -> None:
+        from jarvis.pc.uia_locator import score_and_match_elements
+
+        chrome_closes = [
+            UIAElementSnapshot("Close", "Button", (210, 8, 226, 24), source_root="foreground"),    # top-left (tab 1)
+            UIAElementSnapshot("Close", "Button", (680, 8, 696, 24), source_root="foreground"),    # top-center (tab 2)
+            UIAElementSnapshot("Close", "Button", (1870, 0, 1920, 32), source_root="foreground"),  # top-right (window X)
+        ]
+
+        # Natural spatial phrasing resolves directly to top-right window Close button
+        res_natural = score_and_match_elements(
+            "the close button (X) at the top right corner of the Chrome window",
+            chrome_closes,
+        )
+        self.assertEqual(res_natural["status"], "found")
+        self.assertEqual(res_natural["matches"][0]["x"], 1895)
+        self.assertEqual(res_natural["matches"][0]["y"], 16)
+
+        # Passing back UIA's own formatted display_label resolves unambiguously
+        res_label = score_and_match_elements("Close (Button, top-right)", chrome_closes)
+        self.assertEqual(res_label["status"], "found")
+        self.assertEqual(res_label["matches"][0]["x"], 1895)
+
+        # Bare 'Close' with no spatial hint stays ambiguous
+        res_bare = score_and_match_elements("Close", chrome_closes)
+        self.assertEqual(res_bare["status"], "ambiguous")
 
 
 if __name__ == "__main__":

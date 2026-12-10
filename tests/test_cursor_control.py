@@ -431,6 +431,69 @@ class TestScreenCursor(unittest.TestCase):
         self.assertIn("Aborted", result)
         clicker.assert_not_called()
 
+    def test_copy_and_paste_with_prompt_refinement_and_enter(self) -> None:
+        copied: list[str] = []
+        combos: list[tuple[str, ...]] = []
+        moved: list[tuple[int, int]] = []
+        clicked: list[str] = []
+
+        fake_refiner = lambda raw, _win: (f"Refined: {raw}", "gemini")
+        locator = lambda _t: {
+            "status": "found",
+            "matches": [{"label": "App description text area", "x": 640, "y": 420, "risk": "safe"}],
+            "reason": "ok",
+        }
+
+        # 1. Copy-only with refine=True saves refined prompt to clipboard
+        r_copy = screen_cursor(
+            action="copy",
+            text="build a 3D RAG android app",
+            refine=True,
+            dry_run=False,
+            clipboard_writer=copied.append,
+            prompt_refiner=fake_refiner,
+            window_reader=lambda: {"title": "Google AI Studio", "process": "chrome.exe", "app_hint": "chrome"},
+        )
+        self.assertIn("Refined prompt", r_copy)
+        self.assertEqual(copied, ["Refined: build a 3D RAG android app"])
+
+        # 2. Paste into target text area with refine=True and press_enter=True
+        copied.clear()
+        r_paste = screen_cursor(
+            target="App description text area",
+            action="paste",
+            text="build a 3D RAG android app",
+            refine=True,
+            press_enter=True,
+            dry_run=False,
+            locator=locator,
+            mover=lambda x, y: moved.append((x, y)),
+            clicker=clicked.append,
+            clipboard_writer=copied.append,
+            combo_sender=combos.append,
+            prompt_refiner=fake_refiner,
+            window_reader=lambda: {"title": "Google AI Studio", "process": "chrome.exe", "app_hint": "chrome"},
+            settle_secs=0.0,
+        )
+        self.assertIn("pasted into 'App description text area'", r_paste)
+        self.assertIn("pressed Enter", r_paste)
+        self.assertEqual(moved, [(640, 420)])
+        self.assertEqual(clicked, ["click"])
+        self.assertEqual(copied, ["Refined: build a 3D RAG android app"])
+        self.assertEqual(combos, [("ctrl", "v"), ("enter",)])
+
+        # 3. Paste existing clipboard into currently focused field (no target, no text)
+        combos.clear()
+        r_focused = screen_cursor(
+            action="paste",
+            press_enter=False,
+            dry_run=False,
+            combo_sender=combos.append,
+            settle_secs=0.0,
+        )
+        self.assertIn("Pasted", r_focused)
+        self.assertEqual(combos, [("ctrl", "v")])
+
 
 if __name__ == "__main__":
     unittest.main()

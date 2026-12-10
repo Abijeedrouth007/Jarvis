@@ -5,9 +5,11 @@ from ctypes import wintypes
 import math
 import re
 import sys
+import threading
 import time
 from typing import Any, Callable
 
+from jarvis.pc.shortcut_registry import send_key_combo
 from jarvis.pc.uia_locator import locate_uia_target
 from jarvis.pc.vision_tools import (
     _APP_HINT_LABELS,
@@ -15,6 +17,7 @@ from jarvis.pc.vision_tools import (
     enable_dpi_awareness,
     get_active_window_info,
     locate_screen_target,
+    write_windows_clipboard,
 )
 
 # --- Win32 SendInput structs (64-bit & 32-bit ABI accurate) ---
@@ -89,6 +92,9 @@ SUPPORTED_ACTIONS: tuple[str, ...] = (
     "move",
     "scroll_up",
     "scroll_down",
+    "copy",
+    "paste",
+    "type",
 )
 
 DESTRUCTIVE_KEYWORDS: tuple[str, ...] = (
@@ -120,6 +126,9 @@ _ACTION_PREVIEW_PHRASE: dict[str, str] = {
     "move": "move cursor to",
     "scroll_up": "scroll up on",
     "scroll_down": "scroll down on",
+    "copy": "copy text to clipboard",
+    "paste": "paste text into",
+    "type": "paste text into",
 }
 
 _ACTION_PAST_VERB: dict[str, str] = {
@@ -129,7 +138,29 @@ _ACTION_PAST_VERB: dict[str, str] = {
     "move": "Moved cursor to",
     "scroll_up": "Scrolled up",
     "scroll_down": "Scrolled down",
+    "copy": "Copied",
+    "paste": "Pasted into",
+    "type": "Pasted into",
 }
+
+_LAST_DISAMBIG_LOCK = threading.Lock()
+_LAST_DISAMBIG_MATCHES: list[dict[str, Any]] = []
+
+
+def _set_last_disambiguation_matches(matches: list[dict[str, Any]]) -> None:
+    with _LAST_DISAMBIG_LOCK:
+        _LAST_DISAMBIG_MATCHES.clear()
+        for m in matches:
+            if isinstance(m, dict) and "x" in m and "y" in m:
+                _LAST_DISAMBIG_MATCHES.append(dict(m))
+
+
+def pop_last_disambiguation_matches() -> list[dict[str, Any]]:
+    """Pop the structured candidate matches from the most recent ambiguous screen_cursor call."""
+    with _LAST_DISAMBIG_LOCK:
+        out = [dict(m) for m in _LAST_DISAMBIG_MATCHES]
+        _LAST_DISAMBIG_MATCHES.clear()
+        return out
 
 
 class CursorAbortedError(RuntimeError):
@@ -303,11 +334,74 @@ def _describe_opened_window(before: dict[str, str], after: dict[str, str]) -> st
     return after["title"] or after["process"]
 
 
+def _strip_prompt_wrappers(text: str) -> str:
+    cleaned = str(text or "").strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def refine_prompt_text(
+    raw_text: str,
+    *,
+    active_window: dict[str, str] | None = None,
+    router: Any | None = None,
+) -> tuple[str, str]:
+    """Refine a rough user idea into a high-quality paste-ready prompt using Jarvis's multi-provider LLMRouter."""
+    cleaned = str(raw_text or "").strip()
+    if not cleaned:
+        return "", "none"
+
+    win_title = str((active_window or {}).get("title") or "").strip()
+    win_ctx = f" Target app/window: {win_title}." if win_title else ""
+    system_msg = (
+        "You are an expert prompt engineer. Rewrite the user's rough request into a clear, structured, "
+        "high-quality prompt ready to paste directly into an AI model or app builder."
+        f"{win_ctx} "
+        "Return ONLY the refined prompt text—no preamble, no surrounding quotes, and no markdown code fences."
+    )
+    try:
+        active_router = router
+        if active_router is None:
+            from jarvis.integrations.llm_router import LLMRouter
+
+            active_router = LLMRouter()
+        resp = active_router.complete(
+            messages=[
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": cleaned},
+            ],
+            profile="fast",
+            temperature=0.3,
+            max_tokens=500,
+            timeout=15.0,
+        )
+        refined = _strip_prompt_wrappers(getattr(resp, "text", "") or "")
+        if refined:
+            provider = str(getattr(resp, "provider", "") or "llm")
+            return refined, provider
+    except Exception:
+        pass
+    return cleaned, "fallback"
+
+
 def screen_cursor(
     target: str = "",
     action: str = "click",
     confirm: bool = False,
     *,
+    text: str = "",
+    refine: bool = False,
+    press_enter: bool = False,
+    x: int | None = None,
+    y: int | None = None,
     dry_run: bool = True,
     locator: Callable[[str], dict[str, Any]] | None = None,
     uia_locator: Callable[[str], dict[str, Any]] | None = None,
@@ -315,35 +409,114 @@ def screen_cursor(
     mover: Callable[[int, int], Any] | None = None,
     clicker: Callable[[str], None] | None = None,
     scroller: Callable[[str], None] | None = None,
+    clipboard_writer: Callable[[str], None] | None = None,
+    combo_sender: Callable[[tuple[str, ...]], None] | None = None,
+    prompt_refiner: Callable[[str, dict[str, str]], tuple[str, str]] | None = None,
     window_reader: WindowReader | None = None,
     trace_logger: Any | None = None,
     settle_secs: float = 0.35,
 ) -> str:
-    """Locate a UI element on screen (local UIA fast-lane first, Vision fallback) and perform a guarded cursor action."""
+    """Locate a UI element on screen (local UIA fast-lane first, Vision fallback) and perform a guarded cursor/input action."""
     normalized = _normalize_action(action)
     if normalized not in SUPPORTED_ACTIONS:
         supported = ", ".join(SUPPORTED_ACTIONS)
         return f"Unsupported cursor action '{action}'. Supported actions: {supported}."
 
     cleaned_target = str(target or "").strip()
+    cleaned_text = str(text or "").strip()
     effective_window_reader = window_reader or get_active_window_info
     effective_mover = mover or move_cursor_smooth
     effective_clicker = clicker or perform_click
     effective_scroller = scroller or perform_scroll
+    effective_clipboard_writer = clipboard_writer or write_windows_clipboard
+    effective_combo_sender = combo_sender or send_key_combo
+    effective_refiner = prompt_refiner or (
+        lambda raw, win: refine_prompt_text(raw, active_window=win)
+    )
+
+    # Copy-only action: refine (optional) and save directly to Windows clipboard
+    if normalized == "copy":
+        if not cleaned_text:
+            return "Please provide the text or prompt you want me to copy to the clipboard."
+        final_text = cleaned_text
+        refiner_provider = ""
+        if refine:
+            win_info = _safe_read_window(effective_window_reader)
+            final_text, refiner_provider = effective_refiner(cleaned_text, win_info)
+        preview = " ".join(final_text.split())
+        if len(preview) > 140:
+            preview = preview[:139] + "…"
+        if dry_run:
+            return f"[DRY RUN] Would copy to clipboard: {preview}"
+        effective_clipboard_writer(final_text)
+        if refine and refiner_provider and refiner_provider != "fallback":
+            return f"Refined prompt (via {refiner_provider}) and copied to clipboard: {preview}"
+        return f"Copied to clipboard: {preview}"
+
+    # Paste / type action: optional refine -> save to clipboard -> optional click target -> Ctrl+V -> optional Enter
+    if normalized in {"paste", "type"}:
+        final_text = cleaned_text
+        refiner_provider = ""
+        if cleaned_text and refine:
+            win_info = _safe_read_window(effective_window_reader)
+            final_text, refiner_provider = effective_refiner(cleaned_text, win_info)
+
+        # If no target specified, paste directly into currently focused text area
+        if not cleaned_target and (x is None or y is None):
+            enter_note = " and press Enter" if press_enter else ""
+            if dry_run:
+                if final_text:
+                    preview = " ".join(final_text.split())[:100]
+                    return f"[DRY RUN] Would copy to clipboard and paste '{preview}' into the focused field{enter_note}."
+                return f"[DRY RUN] Would paste clipboard contents into the focused field{enter_note}."
+            if final_text:
+                effective_clipboard_writer(final_text)
+            effective_combo_sender(("ctrl", "v"))
+            if press_enter:
+                if settle_secs > 0:
+                    time.sleep(min(0.12, settle_secs))
+                effective_combo_sender(("enter",))
+            if final_text and refine and refiner_provider and refiner_provider != "fallback":
+                return f"Refined prompt (via {refiner_provider}), saved to clipboard, and pasted{' and submitted' if press_enter else ''}. What's next?"
+            return f"Pasted{' and pressed Enter' if press_enter else ''}. What's next?"
+
+        # Target specified: locate and click it first, then paste
+        # (falls through to the shared locator below using final_text)
+    else:
+        final_text = ""
+        refiner_provider = ""
 
     # Scroll actions work even without a target (at the current cursor position)
-    if normalized in {"scroll_up", "scroll_down"} and not cleaned_target:
+    if normalized in {"scroll_up", "scroll_down"} and not cleaned_target and (x is None or y is None):
         direction = "up" if normalized == "scroll_up" else "down"
         if dry_run:
             return f"[DRY RUN] Would scroll {direction} at current cursor position."
         effective_scroller(direction)
         return f"Scrolled {direction}. What's next?"
 
-    if not cleaned_target:
+    if not cleaned_target and (x is None or y is None):
         return "Please tell me what on the screen you want me to target."
 
+    # Clear any stale disambiguation state before locating
+    _set_last_disambiguation_matches([])
+
     locator_used = "custom"
-    if locator is not None:
+    if x is not None and y is not None:
+        # Direct coordinate-backed execution (e.g., user tapped a disambiguation button)
+        locator_used = "direct_coords"
+        location: dict[str, Any] = {
+            "status": "found",
+            "matches": [
+                {
+                    "label": cleaned_target or f"({int(x)}, {int(y)})",
+                    "x": int(x),
+                    "y": int(y),
+                    "risk": "safe",
+                }
+            ],
+            "locator": "direct_coords",
+        }
+    elif locator is not None:
         location = locator(cleaned_target)
         if isinstance(location, dict) and location.get("locator"):
             locator_used = str(location["locator"])
@@ -389,13 +562,14 @@ def screen_cursor(
         return f"I couldn't locate '{cleaned_target}' right now: {reason or 'unknown error'}."
 
     if status == "ambiguous":
+        capped_matches = [m for m in matches if isinstance(m, dict)][:3]
+        _set_last_disambiguation_matches(capped_matches)
         labels = [
-            f"'{str(m.get('label') or cleaned_target).strip()}'"
-            for m in matches
-            if isinstance(m, dict)
+            f"'{str(m.get('display_label') or m.get('label') or cleaned_target).strip()}'"
+            for m in capped_matches
         ]
         if labels:
-            choices = ", ".join(labels[:5])
+            choices = ", ".join(labels)
             return f"I found multiple matches for '{cleaned_target}': {choices}. Which one should I use?"
         return f"Multiple elements match '{cleaned_target}'. Please be more specific."
 
@@ -434,6 +608,26 @@ def screen_cursor(
         direction = "up" if normalized == "scroll_up" else "down"
         effective_scroller(direction)
         return f"{past_verb} on '{label}'. What's next?"
+
+    if normalized in {"paste", "type"}:
+        effective_clicker("click")
+        if settle_secs > 0:
+            time.sleep(min(0.18, settle_secs))
+        if final_text:
+            effective_clipboard_writer(final_text)
+        effective_combo_sender(("ctrl", "v"))
+        if press_enter:
+            if settle_secs > 0:
+                time.sleep(min(0.12, settle_secs))
+            effective_combo_sender(("enter",))
+        if final_text and refine and refiner_provider and refiner_provider != "fallback":
+            return (
+                f"Refined prompt (via {refiner_provider}), saved to clipboard, and pasted into '{label}'"
+                f"{' and pressed Enter' if press_enter else ''}. What's next?"
+            )
+        return (
+            f"Pasted into '{label}'{' and pressed Enter' if press_enter else ''}. What's next?"
+        )
 
     effective_clicker(normalized)
     if settle_secs > 0:

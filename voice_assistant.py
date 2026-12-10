@@ -31,6 +31,7 @@ from websockets.sync.client import connect as ws_sync_connect
 from jarvis.core.audio_cues import play_listening_chime, play_standby_chime
 from jarvis.core.fast_path import route_fast_path
 from jarvis.core.memory import JarvisMemory
+from jarvis.core.skill_registry import SkillRegistry
 from jarvis.core.tools import VALID_MODES, create_client_tools
 from jarvis.core.trace import TraceLogger, is_dry_run_enabled
 from jarvis.channels.wake_word import (
@@ -177,13 +178,27 @@ def resolve_agent_id(mode: str = "all") -> str | None:
     return None
 
 
-def build_conversation_config(memory: JarvisMemory, mode: str = "all") -> ConversationInitiationData:
+def build_conversation_config(
+    memory: JarvisMemory,
+    mode: str = "all",
+    skill_registry: SkillRegistry | None = None,
+) -> ConversationInitiationData:
     """Build Jarvis's dynamic system prompt and ElevenLabs initiation config for the active mode."""
     normalized_mode = mode.strip().lower()
     if normalized_mode not in VALID_MODES:
         raise ValueError(f"Invalid mode {mode!r}. Expected one of: {', '.join(sorted(VALID_MODES))}.")
 
     user_name = memory.get_preference("user_name", "Abhijith")
+    skills_reg = skill_registry or SkillRegistry(Path(memory.path).parent / "skills")
+    active_skills_snippet = skills_reg.build_prompt_summary(mode=normalized_mode)
+    skills_instruction = (
+        "Use `manage_skills` to diagnose recent errors (`action='diagnose'`), list learned skills (`action='list'`), "
+        "propose new skills or upgrades from the current conversation (`action='propose'`), inspect drafts (`action='inspect'`), "
+        "run active skills (`action='run'`), or approve/reject/rollback/delete skills. "
+        "Always preview pending skills (`confirm=false`) and only pass `confirm=true` for approve, rollback, delete, "
+        "or mutating skill runs after explicit user confirmation. "
+        + (f"{active_skills_snippet} " if active_skills_snippet else "")
+    )
     stark_voice_style_daily = (
         "Speak with calm, dry, zero-fluff Stark-lab brevity. "
         "Skip filler like 'Certainly!' or 'I would be happy to help'. "
@@ -211,13 +226,17 @@ def build_conversation_config(memory: JarvisMemory, mode: str = "all") -> Conver
             "or schedule, check, reschedule, or cancel Google Calendar events. "
             "You do not have PC control tools in daily mode; if the user asks to control their PC, "
             "tell them briefly to use PC mode. "
-            "Whenever the user asks to schedule an event or send a reminder to their phone, use `add_calendar_event` "
+            "Whenever the user asks to schedule an event or send a reminder to their phone, use `manage_calendar(action='add', ...)` "
             "so Google Calendar sends a real push notification to their phone. "
-            "Before deleting any calendar event, call `delete_calendar_event` with `confirm=false` first, "
+            "Before deleting any calendar event, call `manage_calendar(action='delete', ..., confirm=false)` first, "
             "ask the user to confirm, and only call it with `confirm=true` after they explicitly agree. "
+            "Use `trigger_n8n_automation` for WhatsApp (`send_whatsapp`), Gmail (`draft_gmail`, `send_gmail`, `search_gmail`), "
+            "Notion (`search_notion`, `save_notion_page`), Google Drive (`search_drive`), or future n8n automations; always call with "
+            "`confirm=false` first before sending WhatsApp or Gmail messages and only pass `confirm=true` after explicit confirmation. "
             "CRITICAL RULE: Never claim you added, completed, rescheduled, or deleted any task, note, preference, "
             "or calendar event unless you actually invoked the corresponding client tool and received a success result in this turn. "
             "Never save live weather or live web search results into permanent memory unless the user explicitly asks. "
+            f"{skills_instruction}"
             f"{stark_voice_style_daily}"
         )
     elif normalized_mode == "pc":
@@ -225,12 +244,13 @@ def build_conversation_config(memory: JarvisMemory, mode: str = "all") -> Conver
         prompt = (
             f"You are Jarvis (PC Controller), a fast, safety-focused Windows PC operator for {user_name}. "
             f"{pc_context} "
-            "Use your client tools to safely control the Windows PC: `open_app`, `open_folder`, `open_website`, "
+            "Use your client tools to safely control the Windows PC: `open_target(kind='app'|'folder'|'website', name, ...)`, "
             "`pc_control` (status, set_volume 0-100, mute, unmute, media_play_pause, media_next, media_prev, "
-            "coding_mode, deep_work, wrap_up, minimize_all, lock_screen), `read_clipboard` (read or debug clipboard text), "
+            "coding_mode, deep_work, wrap_up, minimize_window, minimize_all, close_window, close_tab, new_tab, lock_screen), `read_clipboard` (read or debug clipboard text), "
             "`ask_screen` (capture and analyze the current screen), "
-            "`screen_cursor(target, action, confirm)` (visually locate an on-screen UI element and glide the cursor "
-            "to click, double_click, right_click, move, scroll_up, or scroll_down), "
+            "`screen_cursor(target, action, text, refine, press_enter, confirm)` (visually locate an on-screen UI element and glide the cursor "
+            "to click, double_click, right_click, move, scroll_up, scroll_down, copy text to clipboard, or paste/enter text into a text box; "
+            "set refine=true to refine a rough prompt via connected LLMs and save it to clipboard before pasting, and press_enter=true to submit), "
             "`set_preference` (for saving app.*, folder.*, site.*, coding_* shortcuts), "
             "and `get_current_time`. "
             "Both `read_clipboard` and `ask_screen` automatically detect the active window context, "
@@ -245,6 +265,7 @@ def build_conversation_config(memory: JarvisMemory, mode: str = "all") -> Conver
             "`confirm=false` first, ask the user to confirm, and only pass `confirm=true` after they explicitly agree. "
             "CRITICAL RULE: Never claim you opened an app/folder/website, clicked or moved the cursor, changed volume/media, "
             "saved a shortcut, or locked the PC unless you actually invoked the corresponding client tool and received a success result in this turn. "
+            f"{skills_instruction}"
             f"{stark_voice_style_pc}"
         )
     else:
@@ -256,10 +277,11 @@ def build_conversation_config(memory: JarvisMemory, mode: str = "all") -> Conver
             "add or complete tasks (synced with Google Tasks on their phone), check their schedule, "
             "save a preference, tell the current time, check the live weather, search the web, "
             "schedule/check/reschedule/cancel Google Calendar events, "
-            "or safely control their Windows PC (open_app, open_folder, open_website, pc_control for "
-            "status, set_volume 0-100, mute/unmute, media_play_pause/media_next/media_prev, coding_mode, deep_work, wrap_up, minimize_all, lock_screen, "
+            "or safely control their Windows PC (open_target for apps/folders/websites, pc_control for "
+            "status, set_volume 0-100, mute/unmute, media_play_pause/media_next/media_prev, coding_mode, deep_work, wrap_up, minimize_window, minimize_all, close_window, close_tab, new_tab, lock_screen, "
             "read_clipboard to read or debug clipboard text, ask_screen to inspect what is on screen, "
-            "and screen_cursor(target, action, confirm) to visually click, double_click, right_click, move, scroll_up, or scroll_down on screen). "
+            "and screen_cursor(target, action, text, refine, press_enter, confirm) to visually click, double_click, right_click, move, scroll_up, scroll_down, "
+            "copy to clipboard (action='copy'), or refine & paste text into a text area (action='paste', refine=true, press_enter=true)). "
             "Both `read_clipboard` and `ask_screen` automatically detect the active window context, "
             "so natural requests like 'Why is this failing?' or 'Check this' map cleanly to "
             "`read_clipboard(debug=true)` or `ask_screen`. "
@@ -268,15 +290,22 @@ def build_conversation_config(memory: JarvisMemory, mode: str = "all") -> Conver
             "after the user explicitly agrees. "
             "After completing a visual `screen_cursor` action, confirm briefly and ask 'What's next?' so the user can "
             "chain the next step hands-free (never ask follow-ups after `lock_screen`). "
-            "Whenever the user asks to schedule an event or send a reminder to their phone, use `add_calendar_event` "
+            "Whenever the user asks to schedule an event or send a reminder to their phone, use `manage_calendar(action='add', ...)` "
             "so Google Calendar sends a real push notification to their phone. "
-            "Before deleting any calendar event, call `delete_calendar_event` with `confirm=false` first, "
+            "Before deleting any calendar event, call `manage_calendar(action='delete', ..., confirm=false)` first, "
             "ask the user to confirm, and only call it with `confirm=true` after they explicitly agree. "
             "Similarly, before locking the PC (`lock_screen`) or setting volume above 80%, call `pc_control` with "
             "`confirm=false` first and only pass `confirm=true` after the user explicitly confirms. "
+            "For complex multi-step research, debugging, or automations, call `delegate_task` so Jarvis plans "
+            "asynchronously in the background and prepares a concise approval summary; use `manage_task_plan` "
+            "(status/list/approve/reject) and only call `manage_task_plan(action='approve')` after explicit user approval. "
+            "Use `trigger_n8n_automation` for WhatsApp (`send_whatsapp`), Gmail (`draft_gmail`, `send_gmail`, `search_gmail`), "
+            "Notion (`search_notion`, `save_notion_page`), Google Drive (`search_drive`), or future n8n automations; always call with "
+            "`confirm=false` first before sending WhatsApp or Gmail messages and only pass `confirm=true` after explicit confirmation. "
             "CRITICAL RULE: Never claim you added, completed, rescheduled, deleted, opened, or changed any task, "
             "note, preference, calendar event, or PC setting unless you actually invoked the corresponding client tool "
             "and received a success result in this turn. "
+            f"{skills_instruction}"
             "Never save live weather or live web search results into permanent memory unless the user explicitly asks. "
             f"{stark_voice_style_pc}"
         )
@@ -785,6 +814,47 @@ def parse_text_command(raw: str) -> tuple[str, dict[str, object]] | None:
         return "web_search", {"query": arg}
     if cmd == "research":
         return "web_search", {"query": arg, "mode": "deep"}
+    if cmd == "plan":
+        return "delegate_task", {"goal": arg}
+    if cmd == "plans":
+        return "manage_task_plan", {"action": "pending" if arg.lower() == "pending" else "list"}
+    if cmd == "planstatus":
+        return "manage_task_plan", {"action": "status", "plan_id": arg}
+    if cmd == "approve":
+        return "manage_task_plan", {"action": "approve", "plan_id": arg}
+    if cmd == "reject":
+        return "manage_task_plan", {"action": "reject", "plan_id": arg}
+    if cmd == "skills":
+        return "manage_skills", {"action": "list"}
+    if cmd == "skill":
+        sub_parts = arg.split(maxsplit=1)
+        sub = sub_parts[0].lower() if sub_parts else "list"
+        rest = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+        if sub in {"list", "show"}:
+            return "manage_skills", {"action": "list"}
+        if sub in {"diagnose", "diagnostics", "errors", "health"}:
+            return "manage_skills", {"action": "diagnose", "name": rest}
+        if sub in {"propose", "draft", "create", "upgrade"}:
+            return "manage_skills", {"action": "propose", "goal": rest}
+        if sub in {"inspect", "preview", "status"}:
+            return "manage_skills", {"action": "inspect", "name": rest}
+        if sub in {"approve", "activate"}:
+            return "manage_skills", {"action": "approve", "name": rest, "confirm": True}
+        if sub in {"reject", "discard"}:
+            return "manage_skills", {"action": "reject", "name": rest}
+        if sub in {"rollback", "revert"}:
+            return "manage_skills", {"action": "rollback", "name": rest, "confirm": True}
+        if sub in {"delete", "remove"}:
+            return "manage_skills", {"action": "delete", "name": rest, "confirm": True}
+        if sub in {"run", "execute"}:
+            run_parts = rest.split(maxsplit=1)
+            sname = run_parts[0] if run_parts else ""
+            sargs = run_parts[1].strip() if len(run_parts) > 1 else ""
+            params_out: dict[str, object] = {"action": "run", "name": sname, "confirm": True}
+            if sargs:
+                params_out["args"] = sargs
+            return "manage_skills", params_out
+        return "manage_skills", {"action": "inspect", "name": sub}
     if cmd == "play":
         routed = route_fast_path(line)
         if routed is not None:
@@ -894,6 +964,34 @@ def parse_text_command(raw: str) -> tuple[str, dict[str, object]] | None:
         if len(scroll_parts) > 1 and scroll_parts[1].strip():
             params["target"] = scroll_parts[1].strip()
         return "screen_cursor", params
+    if cmd == "whatsapp":
+        wa_parts = arg.split(maxsplit=1)
+        if len(wa_parts) < 2 or not wa_parts[1].strip():
+            raise ValueError("Usage: whatsapp <phone> <message> [confirm]")
+        to_num = wa_parts[0].strip()
+        msg_body = wa_parts[1].strip()
+        confirm = False
+        if msg_body.lower().endswith(" confirm"):
+            confirm = True
+            msg_body = msg_body[: -len(" confirm")].strip()
+        return "trigger_n8n_automation", {
+            "action": "send_whatsapp",
+            "to": to_num,
+            "message": msg_body,
+            "confirm": confirm,
+        }
+    if cmd == "n8n":
+        n8n_parts = arg.split(maxsplit=1)
+        if not n8n_parts or not n8n_parts[0].strip():
+            raise ValueError("Usage: n8n <action> [json_payload]")
+        action_name = n8n_parts[0].strip()
+        params: dict[str, object] = {"action": action_name}
+        if len(n8n_parts) > 1 and n8n_parts[1].strip():
+            extra = json.loads(n8n_parts[1].strip())
+            if not isinstance(extra, dict):
+                raise ValueError("n8n payload must be a JSON object.")
+            params.update(extra)
+        return "trigger_n8n_automation", params
 
     return route_fast_path(line)
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
+from pathlib import Path
 from typing import Any, Callable
 
 from elevenlabs.conversational_ai.conversation import ClientTools
@@ -19,7 +21,17 @@ from jarvis.integrations.google_tasks import (
     list_google_tasks,
 )
 from jarvis.integrations.live_info import fetch_weather, gemini_web_search
+from jarvis.integrations.n8n_bridge import trigger_n8n_automation as run_n8n_automation
 from jarvis.core.memory import JarvisMemory
+from jarvis.core.notifications import BackgroundNotification, NotificationCenter
+from jarvis.core.skill_author import SkillAuthor, format_skill_preview
+from jarvis.core.skill_diagnostics import build_diagnostics_report, format_diagnostics_report
+from jarvis.core.skill_registry import SkillRegistry, normalize_slug
+from jarvis.core.skill_runner import run_skill as execute_registered_skill
+from jarvis.core.task_orchestrator import (
+    TaskOrchestrator,
+    make_sync_client_tool_executor,
+)
 from jarvis.pc.pc_control import (
     list_folder_files as pc_list_folder_files,
     open_app as pc_open_app,
@@ -66,7 +78,7 @@ def _should_play_action_chime(
         action = str(params.get("action", "")).strip().lower()
         if action in {"status", "system_status", "get_system_status"}:
             return False
-    if name == "open_folder" and _safe_bool(params.get("list_only"), default=False):
+    if name in {"open_folder", "open_target"} and _safe_bool(params.get("list_only"), default=False):
         return False
     stripped = (result or "").strip()
     if not stripped:
@@ -120,6 +132,10 @@ def create_client_tools(
     text_mode: bool = False,
     on_tool_start: Callable[[str], None] | None = None,
     on_tool_end: Callable[[str], None] | None = None,
+    orchestrator: TaskOrchestrator | None = None,
+    skill_registry: SkillRegistry | None = None,
+    skill_author: SkillAuthor | None = None,
+    notifications: NotificationCenter | None = None,
 ) -> ClientTools:
     """Create and register local ElevenLabs ClientTools for the given profile mode ('daily', 'pc', or 'all')."""
     normalized_mode = mode.strip().lower()
@@ -128,6 +144,30 @@ def create_client_tools(
 
     client_tools = ClientTools()
     effective_dry_run = is_dry_run_enabled() if dry_run is None else dry_run
+
+    def _on_bg_notify(note: BackgroundNotification) -> None:
+        if trace_logger is not None:
+            trace_logger.log("notification", **note.to_dict())
+        if not text_mode:
+            play_action_chime(dry_run=effective_dry_run, text_mode=text_mode)
+
+    notification_center = notifications or NotificationCenter(on_notify=_on_bg_notify)
+    task_orchestrator = orchestrator or TaskOrchestrator(
+        memory=memory,
+        trace_logger=trace_logger,
+        dry_run=effective_dry_run,
+        notifications=notification_center,
+    )
+    if getattr(task_orchestrator, "notifications", None) is None:
+        task_orchestrator.notifications = notification_center
+    skills_reg = skill_registry or SkillRegistry(Path(memory.path).parent / "skills")
+    skills_auth = skill_author or SkillAuthor(
+        registry=skills_reg,
+        trace_logger=trace_logger,
+        notifications=notification_center,
+    )
+    if getattr(skills_auth, "notifications", None) is None:
+        skills_auth.notifications = notification_center
 
     def _register(
         name: str,
@@ -173,6 +213,9 @@ def create_client_tools(
                         dry_run=effective_dry_run,
                         mode=normalized_mode,
                     )
+                bg_banner = notification_center.drain_formatted()
+                if bg_banner:
+                    result = f"{result}\n{bg_banner}"
                 return result
             finally:
                 if on_tool_end is not None:
@@ -423,38 +466,385 @@ def create_client_tools(
         target = str(parameters.get("target", "")).strip()
         action = str(parameters.get("action", "click") or "click").strip() or "click"
         confirm = _safe_bool(parameters.get("confirm"), default=False)
+        text = str(parameters.get("text", "")).strip()
+        refine = _safe_bool(parameters.get("refine"), default=False)
+        press_enter = _safe_bool(parameters.get("press_enter"), default=False)
+        raw_x = parameters.get("x")
+        raw_y = parameters.get("y")
+        coord_x = int(raw_x) if isinstance(raw_x, (int, float)) and not isinstance(raw_x, bool) else None
+        coord_y = int(raw_y) if isinstance(raw_y, (int, float)) and not isinstance(raw_y, bool) else None
         print(
             f"[Tool] screen_cursor(target={target!r}, action={action!r}, "
-            f"confirm={confirm}, dry_run={effective_dry_run})"
+            f"refine={refine}, press_enter={press_enter}, confirm={confirm}, dry_run={effective_dry_run})"
         )
-        return run_screen_cursor(
-            target=target,
-            action=action,
-            confirm=confirm,
-            dry_run=effective_dry_run,
-            trace_logger=trace_logger,
+        kwargs: dict[str, Any] = {
+            "target": target,
+            "action": action,
+            "confirm": confirm,
+            "text": text,
+            "refine": refine,
+            "press_enter": press_enter,
+            "dry_run": effective_dry_run,
+            "trace_logger": trace_logger,
+        }
+        if coord_x is not None and coord_y is not None:
+            kwargs["x"] = coord_x
+            kwargs["y"] = coord_y
+        return run_screen_cursor(**kwargs)
+
+    def delegate_task(parameters: dict[str, Any]) -> str:
+        goal = str(parameters.get("goal", "") or parameters.get("task", "")).strip()
+        extra_context = str(parameters.get("context", "")).strip()
+        tainted = _safe_bool(parameters.get("tainted"), default=bool(extra_context))
+        print(f"[Tool] delegate_task(goal={goal!r}, mode={normalized_mode!r}, tainted={tainted})")
+        if not goal:
+            return "Please tell me what goal or multi-step task you want me to plan."
+        plan = task_orchestrator.submit_goal(
+            goal=goal,
+            mode=normalized_mode,
+            extra_context=extra_context,
+            tainted=tainted,
+            async_run=True,
+        )
+        return (
+            f"Started System-2 planning for task plan #{plan['id']}: '{plan['goal']}'. "
+            f"I will analyze it in the background and prepare a quick approval summary. "
+            f"Ask for 'status of task {plan['id']}' in a moment."
         )
 
-    _register("save_note", save_note, domain="daily")
-    _register("get_notes", get_notes, domain="daily")
-    _register("delete_note", delete_note, domain="daily")
-    _register("add_task", add_task, domain="daily")
-    _register("complete_task", complete_task, domain="daily")
-    _register("get_schedule", get_schedule, domain="daily")
+    def manage_task_plan(parameters: dict[str, Any]) -> str:
+        action = str(parameters.get("action", "list") or "list").strip().lower()
+        plan_id = str(parameters.get("plan_id", "") or parameters.get("id", "")).strip()
+        token = str(parameters.get("approval_token", "") or parameters.get("token", "")).strip() or None
+        reason = str(parameters.get("reason", "")).strip()
+        print(f"[Tool] manage_task_plan(action={action!r}, plan_id={plan_id!r}, mode={normalized_mode!r})")
+
+        if action in {"list", "pending"}:
+            statuses = ("drafting", "pending_approval") if action == "pending" else None
+            plans = memory.list_task_plans(statuses=statuses, limit=5)
+            if not plans:
+                return "There are no task plans right now."
+            lines = [f"#{p['id']} [{p['status']}]: {p['goal']}" for p in plans]
+            return "Task plans: " + " | ".join(lines)
+
+        if action in {"status", "get", "summary"}:
+            if not plan_id:
+                recent = memory.list_task_plans(limit=1)
+                if not recent:
+                    return "There are no task plans yet."
+                return task_orchestrator.format_plan_summary(recent[0])
+            plan = memory.get_task_plan(plan_id)
+            if plan is None:
+                return f"No task plan matched '{plan_id}'."
+            return task_orchestrator.format_plan_summary(plan)
+
+        if action == "approve":
+            if not plan_id:
+                pending = memory.list_task_plans(statuses=("pending_approval",), limit=1)
+                if not pending:
+                    return "There is no pending task plan waiting for approval."
+                plan_id = str(pending[0]["id"])
+            executor = make_sync_client_tool_executor(client_tools)
+            _, msg, _ = task_orchestrator.approve_and_execute(
+                plan_id,
+                tool_executor=executor,
+                approval_token=token,
+            )
+            return msg
+
+        if action in {"reject", "cancel"}:
+            if not plan_id:
+                pending = memory.list_task_plans(statuses=("drafting", "pending_approval"), limit=1)
+                if not pending:
+                    return "There is no pending task plan to reject."
+                plan_id = str(pending[0]["id"])
+            _, msg, _ = task_orchestrator.reject_plan(plan_id, reason=reason)
+            return msg
+
+        return (
+            f"Unknown manage_task_plan action '{action}'. "
+            "Use 'list', 'pending', 'status', 'approve', or 'reject'."
+        )
+
+    def trigger_n8n_automation(parameters: dict[str, Any]) -> str:
+        action = str(parameters.get("action", "")).strip()
+        to = str(parameters.get("to", "")).strip()
+        subject = str(parameters.get("subject", "")).strip()
+        message = str(parameters.get("message", "")).strip()
+        query = str(parameters.get("query", "")).strip()
+        payload = parameters.get("payload")
+        confirm = _safe_bool(parameters.get("confirm"), default=False)
+        print(
+            f"[Tool] trigger_n8n_automation(action={action!r}, to={to!r}, query={query!r}, "
+            f"confirm={confirm}, dry_run={effective_dry_run})"
+        )
+        return run_n8n_automation(
+            action=action,
+            to=to,
+            subject=subject,
+            message=message,
+            query=query,
+            payload=payload,
+            confirm=confirm,
+            dry_run=effective_dry_run,
+            memory=memory,
+        )
+
+    def manage_notes(parameters: dict[str, Any]) -> str:
+        action = str(parameters.get("action", "get") or "get").strip().lower()
+        if action in {"save", "add", "create"}:
+            return save_note(parameters)
+        if action in {"get", "search", "list", "find"}:
+            return get_notes(parameters)
+        if action in {"delete", "remove"}:
+            return delete_note(parameters)
+        return f"Unknown manage_notes action '{action}'. Use 'save', 'get', or 'delete'."
+
+    def manage_tasks(parameters: dict[str, Any]) -> str:
+        action = str(parameters.get("action", "list") or "list").strip().lower()
+        if action in {"add", "create"}:
+            return add_task(parameters)
+        if action in {"complete", "done", "finish"}:
+            return complete_task(parameters)
+        if action in {"list", "get", "schedule", "show"}:
+            return get_schedule(parameters)
+        return f"Unknown manage_tasks action '{action}'. Use 'add', 'complete', or 'list'."
+
+    def manage_calendar(parameters: dict[str, Any]) -> str:
+        action = str(parameters.get("action", "get") or "get").strip().lower()
+        if action in {"add", "create", "schedule"}:
+            return add_calendar_event(parameters)
+        if action in {"get", "list", "show"}:
+            return get_calendar_events(parameters)
+        if action in {"reschedule", "move", "update"}:
+            return reschedule_calendar_event(parameters)
+        if action in {"delete", "cancel", "remove"}:
+            return delete_calendar_event(parameters)
+        return f"Unknown manage_calendar action '{action}'. Use 'add', 'get', 'reschedule', or 'delete'."
+
+    def open_target(parameters: dict[str, Any]) -> str:
+        kind = str(parameters.get("kind", "") or parameters.get("type", "")).strip().lower()
+        name = str(parameters.get("name", "")).strip()
+        if not kind:
+            if parameters.get("app_name"):
+                kind = "app"
+            elif parameters.get("folder_name"):
+                kind = "folder"
+            elif parameters.get("site_name"):
+                kind = "website"
+        if kind == "app":
+            mapped = dict(parameters)
+            if name and not mapped.get("app_name"):
+                mapped["app_name"] = name
+            return open_app(mapped)
+        if kind == "folder":
+            mapped = dict(parameters)
+            if name and not mapped.get("folder_name"):
+                mapped["folder_name"] = name
+            return open_folder(mapped)
+        if kind in {"website", "site", "web", "url"}:
+            mapped = dict(parameters)
+            if name and not mapped.get("site_name"):
+                mapped["site_name"] = name
+            return open_website(mapped)
+        return f"Unknown open_target kind '{kind}'. Use 'app', 'folder', or 'website'."
+
+    def manage_skills(parameters: dict[str, Any]) -> str:
+        action = str(parameters.get("action", "list") or "list").strip().lower()
+        name = str(parameters.get("name", "") or "").strip()
+        goal = str(parameters.get("goal", "") or "").strip()
+        tier = str(parameters.get("tier", "auto") or "auto").strip().lower()
+        confirm = _safe_bool(parameters.get("confirm"), default=False)
+        allow_network = _safe_bool(parameters.get("allow_network"), default=False)
+        raw_args = parameters.get("args")
+        parsed_args: dict[str, Any] = {}
+        if isinstance(raw_args, dict):
+            parsed_args = dict(raw_args)
+        elif isinstance(raw_args, str) and raw_args.strip():
+            try:
+                loaded = json.loads(raw_args)
+                if isinstance(loaded, dict):
+                    parsed_args = loaded
+                else:
+                    return "Invalid args: expected a JSON object."
+            except json.JSONDecodeError as exc:
+                return f"Invalid args JSON: {exc}"
+
+        print(f"[Tool] manage_skills(action={action!r}, name={name!r}, confirm={confirm!r})")
+
+        if action in {"diagnose", "diagnostics", "errors", "health"}:
+            trace_path = trace_logger.path if trace_logger is not None else Path("logs") / "trace.jsonl"
+            report = build_diagnostics_report(
+                trace_path=trace_path,
+                skills_dir=skills_reg.base_dir,
+                project_root=Path(__file__).resolve().parent.parent.parent,
+                target_path=name or goal,
+            )
+            return format_diagnostics_report(report)
+
+        if action in {"list", "show"}:
+            listing = skills_reg.list_skills(mode=normalized_mode, include_pending=True)
+            active = listing["active"]
+            pending = listing["pending"]
+            if not active and not pending:
+                return "No learned skills yet. Say 'add a new skill' or use manage_skills(action='propose', goal=...)."
+            parts: list[str] = []
+            if active:
+                parts.append(
+                    "Active skills: "
+                    + "; ".join(f"{s.slug} v{s.version} (T{s.tier}, {s.mode})" for s in active)
+                )
+            if pending:
+                parts.append(
+                    "Pending/draft skills: "
+                    + "; ".join(f"{s.slug} v{s.version} [{s.status}]" for s in pending)
+                )
+            return "\n".join(parts)
+
+        if action in {"propose", "draft", "create", "upgrade", "iterate", "fix"}:
+            effective_goal = goal or (f"Create or upgrade skill '{name}' based on our recent conversation." if name else "")
+            if not effective_goal:
+                return "Please describe what skill you want me to create or upgrade."
+            return skills_auth.propose_skill(
+                goal=effective_goal,
+                name=name,
+                tier=tier,
+                allow_network=allow_network,
+                mode=normalized_mode,
+            )
+
+        if action in {"inspect", "preview", "status"}:
+            if not name:
+                return "Please provide the skill name to inspect."
+            try:
+                manifest = skills_reg.get_latest(name)
+            except ValueError as exc:
+                return str(exc)
+            if manifest is None:
+                return f"Skill '{name}' was not found."
+            return format_skill_preview(manifest)
+
+        if action in {"approve", "activate"}:
+            if not name:
+                return "Please provide the skill name to approve."
+            try:
+                pending = skills_reg.get_pending(name)
+            except ValueError as exc:
+                return str(exc)
+            if pending is None:
+                _, msg, _ = skills_reg.approve(name)
+                return msg
+            if not confirm:
+                return (
+                    f"Confirmation required before activating skill '{pending.slug}' v{pending.version}.\n"
+                    f"{format_skill_preview(pending)}"
+                )
+            _, msg, _ = skills_reg.approve(name)
+            return msg
+
+        if action in {"reject", "discard"}:
+            if not name:
+                return "Please provide the skill name to reject."
+            try:
+                _, msg = skills_reg.reject(name)
+                return msg
+            except ValueError as exc:
+                return str(exc)
+
+        if action in {"run", "execute"}:
+            if not name:
+                return "Please provide the skill name to run."
+            executor = make_sync_client_tool_executor(client_tools)
+            return execute_registered_skill(
+                skills_reg,
+                name,
+                parsed_args,
+                mode=normalized_mode,
+                dry_run=effective_dry_run,
+                confirm=confirm,
+                tool_executor=executor,
+                llm_router=skills_auth.router,
+            )
+
+        if action in {"rollback", "revert"}:
+            if not name:
+                return "Please provide the skill name to roll back."
+            if not confirm:
+                return (
+                    f"Confirmation required before rolling back skill '{name}' to its previous version. "
+                    f"Call again with confirm=True after user confirmation."
+                )
+            try:
+                _, msg, _ = skills_reg.rollback(name)
+                return msg
+            except ValueError as exc:
+                return str(exc)
+
+        if action in {"delete", "remove"}:
+            if not name:
+                return "Please provide the skill name to delete."
+            if not confirm:
+                return (
+                    f"Confirmation required before deleting skill '{name}'. "
+                    f"Call again with confirm=True after user confirmation."
+                )
+            try:
+                _, msg = skills_reg.delete(name)
+                return msg
+            except ValueError as exc:
+                return str(exc)
+
+        return (
+            f"Unknown manage_skills action '{action}'. "
+            "Use 'diagnose', 'list', 'propose', 'inspect', 'approve', 'reject', 'run', 'rollback', or 'delete'."
+        )
+
+    # Consolidated 16-tool surface (11 daily, 10 pc, 16 all)
+    _register("manage_notes", manage_notes, domain="daily")
+    _register("manage_tasks", manage_tasks, domain="daily")
+    _register("manage_calendar", manage_calendar, domain="daily")
     _register("set_preference", set_preference, domain="shared")
     _register("get_current_time", get_current_time, domain="shared")
+    _register("delegate_task", delegate_task, domain="shared")
+    _register("manage_task_plan", manage_task_plan, domain="shared")
+    _register("manage_skills", manage_skills, domain="shared")
     _register("get_weather", get_weather, domain="daily")
     _register("web_search", web_search, domain="daily")
-    _register("add_calendar_event", add_calendar_event, domain="daily")
-    _register("get_calendar_events", get_calendar_events, domain="daily")
-    _register("reschedule_calendar_event", reschedule_calendar_event, domain="daily")
-    _register("delete_calendar_event", delete_calendar_event, domain="daily")
-    _register("open_app", open_app, domain="pc")
-    _register("open_folder", open_folder, domain="pc")
-    _register("open_website", open_website, domain="pc")
+    _register("trigger_n8n_automation", trigger_n8n_automation, domain="daily")
+    _register("open_target", open_target, domain="pc")
     _register("pc_control", pc_control, domain="pc")
     _register("read_clipboard", read_clipboard, domain="pc")
     _register("ask_screen", ask_screen, domain="pc")
     _register("screen_cursor", screen_cursor, domain="pc")
+
+    # Backwards-compatible legacy alias dispatcher (preserves mode isolation, --text, fast_path, and ElevenLabs)
+    _legacy_aliases: dict[str, tuple[str, dict[str, Any]]] = {
+        "save_note": ("manage_notes", {"action": "save"}),
+        "get_notes": ("manage_notes", {"action": "get"}),
+        "delete_note": ("manage_notes", {"action": "delete"}),
+        "add_task": ("manage_tasks", {"action": "add"}),
+        "complete_task": ("manage_tasks", {"action": "complete"}),
+        "get_schedule": ("manage_tasks", {"action": "list"}),
+        "add_calendar_event": ("manage_calendar", {"action": "add"}),
+        "get_calendar_events": ("manage_calendar", {"action": "get"}),
+        "reschedule_calendar_event": ("manage_calendar", {"action": "reschedule"}),
+        "delete_calendar_event": ("manage_calendar", {"action": "delete"}),
+        "open_app": ("open_target", {"kind": "app"}),
+        "open_folder": ("open_target", {"kind": "folder"}),
+        "open_website": ("open_target", {"kind": "website"}),
+    }
+
+    _orig_handle = client_tools.handle
+
+    async def _handle_with_aliases(tool_name: str, parameters: dict[str, Any]) -> Any:
+        if tool_name not in client_tools.tools and tool_name in _legacy_aliases:
+            target_tool, extra = _legacy_aliases[tool_name]
+            if target_tool in client_tools.tools:
+                merged = dict(parameters or {})
+                merged.update(extra)
+                return await _orig_handle(target_tool, merged)
+        return await _orig_handle(tool_name, parameters)
+
+    client_tools.handle = _handle_with_aliases  # type: ignore[method-assign]
 
     return client_tools

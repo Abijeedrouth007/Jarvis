@@ -295,6 +295,44 @@
     .log-ts { color: #64748b; }
     .log-src { color: #38bdf8; }
 
+    .plan-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .plan-item {
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.72);
+      border-radius: 12px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .plan-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+
+    .plan-body {
+      font-size: 0.78rem;
+      color: var(--muted);
+      white-space: pre-wrap;
+      line-height: 1.4;
+    }
+
+    .plan-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
     .footer {
       display: flex;
       justify-content: space-between;
@@ -385,6 +423,16 @@
             <button class="seg-btn" data-dry="false" onclick="setDryRun(false)">Live</button>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">
+        <span>System-2 Task Plans</span>
+        <span id="planCount"></span>
+      </div>
+      <div id="planList" class="plan-list">
+        <div style="font-size:0.82rem; color:var(--muted);">No task plans yet.</div>
       </div>
     </section>
 
@@ -569,10 +617,93 @@
       } catch (_) {}
     }
 
+    async function actOnPlan(endpoint, planId, token) {
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Jarvis-Token": TOKEN,
+          },
+          body: JSON.stringify({ plan_id: String(planId), approval_token: token || "" }),
+        });
+        const data = await res.json();
+        showToast(data.message || (res.ok ? "Done." : "Plan action failed."), !res.ok);
+        refreshPlans();
+        refreshLogs();
+      } catch (err) {
+        showToast("Could not reach Jarvis launcher.", true);
+      }
+    }
+
+    async function refreshPlans() {
+      try {
+        const res = await fetch("/api/plans", { headers: { "X-Jarvis-Token": TOKEN } });
+        if (!res.ok) return;
+        const data = await res.json();
+        const plans = data.plans || [];
+        const pendingCount = plans.filter((p) => p.status === "pending_approval").length;
+        document.getElementById("planCount").textContent = pendingCount ? `${pendingCount} pending` : "";
+        const box = document.getElementById("planList");
+        box.innerHTML = "";
+        if (!plans.length) {
+          const empty = document.createElement("div");
+          empty.style.cssText = "font-size:0.82rem; color:var(--muted);";
+          empty.textContent = "No task plans yet.";
+          box.appendChild(empty);
+          return;
+        }
+        for (const p of plans.slice(0, 6)) {
+          const item = document.createElement("div");
+          item.className = "plan-item";
+
+          const head = document.createElement("div");
+          head.className = "plan-head";
+          const title = document.createElement("span");
+          title.textContent = `#${p.id} ${p.goal}`;
+          const badge = document.createElement("span");
+          badge.className = "pill" + (p.status === "pending_approval" ? " live" : "");
+          badge.textContent = p.status;
+          head.appendChild(title);
+          head.appendChild(badge);
+          item.appendChild(head);
+
+          if (p.answer_summary || p.approval_summary) {
+            const body = document.createElement("div");
+            body.className = "plan-body";
+            const parts = [];
+            if (p.answer_summary) parts.push(`Finding: ${p.answer_summary}`);
+            if (p.approval_summary) parts.push(`Actions:\n${p.approval_summary}`);
+            body.textContent = parts.join("\n");
+            item.appendChild(body);
+          }
+
+          if (p.status === "pending_approval") {
+            const actions = document.createElement("div");
+            actions.className = "plan-actions";
+            const okBtn = document.createElement("button");
+            okBtn.className = "inline-btn";
+            okBtn.textContent = "Approve";
+            okBtn.onclick = () => actOnPlan("/api/plans/approve", p.id, p.approval_token);
+            const noBtn = document.createElement("button");
+            noBtn.className = "inline-btn danger";
+            noBtn.textContent = "Reject";
+            noBtn.onclick = () => actOnPlan("/api/plans/reject", p.id, p.approval_token);
+            actions.appendChild(okBtn);
+            actions.appendChild(noBtn);
+            item.appendChild(actions);
+          }
+          box.appendChild(item);
+        }
+      } catch (_) {}
+    }
+
     refreshStatus();
+    refreshPlans();
     refreshLogs();
     setInterval(() => {
       refreshStatus();
+      refreshPlans();
       refreshLogs();
     }, 2000);
   </script>
