@@ -164,6 +164,7 @@ def run_skill(
                 args=safe_args,
                 ctx=ctx,
                 timeout_secs=15.0,
+                expected_sha256=manifest.code_sha256,
             )
         else:
             return f"Unsupported skill tier {manifest.tier} for '{safe_slug}'."

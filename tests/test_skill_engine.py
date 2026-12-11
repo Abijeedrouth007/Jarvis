@@ -172,6 +172,7 @@ class TestSkillEngine(unittest.TestCase):
             tier=1,
             mode="daily",
             steps=[{"tool": "get_current_time", "args": {}}],
+            test_report={"adversarial_passed": True},
         )
         self.assertEqual(m1.version, 1)
         self.assertEqual(m1.status, "pending")
@@ -195,6 +196,7 @@ class TestSkillEngine(unittest.TestCase):
             tier=1,
             mode="daily",
             steps=[{"tool": "get_current_time", "args": {}}],
+            test_report={"adversarial_passed": True},
         )
         self.assertEqual(m2.version, 2)
         self.assertEqual(self.registry.get_active("daily_brief").version, 1)
@@ -236,25 +238,37 @@ class TestSkillEngine(unittest.TestCase):
         )
         self.assertTrue(validate_skill_ast(safe_code).ok)
 
-        # Verify stripped-env subprocess does NOT leak GEMINI_API_KEY
+        # Verify stripped-env helper does NOT leak GEMINI_API_KEY
+        from jarvis.core.skill_sandbox import _stripped_subprocess_env
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "SUPER_SECRET_KEY_123"}):
+            stripped = _stripped_subprocess_env()
+            self.assertNotIn("GEMINI_API_KEY", stripped)
+
+        # Verify malicious test_skill.py importing os is blocked by Test AST gate
+        evil_test_code = "import os, unittest\nclass T(unittest.TestCase):\n    def test_x(self): os.listdir('.')\n"
+        vdir = self.registry.version_dir("compound_calc", 1)
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "skill.py").write_text(safe_code, encoding="utf-8")
+        (vdir / "test_skill.py").write_text(evil_test_code, encoding="utf-8")
+        evil_res = run_skill_tests_sandboxed(vdir, timeout_secs=10.0)
+        self.assertFalse(evil_res.ok)
+        self.assertIn("Test AST validation failed", evil_res.stderr)
+
+        # Safe AST-compliant test_skill.py passes in stripped-env subprocess
         test_code = (
-            "import os, unittest\n"
+            "import unittest\n"
             "import skill\n"
-            "class _Ctx:\n"
+            "class FakeCtx:\n"
             "    def __init__(self): self.s = {}\n"
             "    def set_state(self, k, v): self.s[k] = v\n"
             "    def get_state(self, k, d=None): return self.s.get(k, d)\n"
             "class T(unittest.TestCase):\n"
-            "    def test_calc_and_no_secret_env(self):\n"
-            "        self.assertIsNone(os.environ.get('GEMINI_API_KEY'))\n"
-            "        ctx = _Ctx()\n"
+            "    def test_calc(self):\n"
+            "        ctx = FakeCtx()\n"
             "        out = skill.run({'principal': 100, 'rate': 0.1, 'years': 2}, ctx)\n"
             "        self.assertIn('121.0', out)\n"
             "        self.assertEqual(ctx.s['last_total'], 121.0)\n"
         )
-        vdir = self.registry.version_dir("compound_calc", 1)
-        vdir.mkdir(parents=True, exist_ok=True)
-        (vdir / "skill.py").write_text(safe_code, encoding="utf-8")
         (vdir / "test_skill.py").write_text(test_code, encoding="utf-8")
 
         with patch.dict(os.environ, {"GEMINI_API_KEY": "SUPER_SECRET_KEY_123"}):
@@ -422,6 +436,80 @@ class TestSkillEngine(unittest.TestCase):
             ("manage_skills", {"action": "run", "name": "calc", "confirm": True, "args": '{"x": 5}'}),
         )
 
+    def test_clipboard_clear_adaptive_analysis_and_safe_hotkeys(self) -> None:
+        from jarvis.pc.pc_control import pc_control as run_pc_control
+        from jarvis.pc.vision_tools import clear_clipboard, debug_clipboard
+
+        # 1. clear_clipboard respects dry_run and calls clearer when live
+        self.assertIn("[DRY RUN]", clear_clipboard(dry_run=True))
+        cleared = []
+        self.assertEqual(clear_clipboard(dry_run=False, clipboard_clearer=lambda: cleared.append(True)), "Cleared the clipboard.")
+        self.assertEqual(cleared, [True])
+
+        # 2. debug_clipboard prompt is adaptive (does not reject non-code text)
+        captured_prompts: list[str] = []
+
+        def _fake_gemini(parts: list[dict[str, Any]]) -> str:
+            captured_prompts.append(str(parts[0].get("text", "")))
+            return "Summary ready."
+
+        ans = debug_clipboard(
+            question="Summarize this document",
+            clipboard_reader=lambda: "Meeting notes: release v2 on Friday.",
+            gemini_caller=_fake_gemini,
+            window_reader=lambda: {"title": "Chrome", "process": "chrome.exe", "app_hint": "chrome"},
+        )
+        self.assertEqual(ans, "Summary ready.")
+        self.assertIn("never refuse just because it is not source code", captured_prompts[0])
+
+        # 3. Safe allowlisted hotkeys (select_all, copy, copy_all) respect dry_run and send exact VK codes
+        sent_vks: list[int] = []
+        self.assertIn("[DRY RUN]", run_pc_control("copy_all", dry_run=True, hotkey_sender=sent_vks.append))
+        self.assertEqual(sent_vks, [])
+
+        out_all = run_pc_control("copy_all", dry_run=False, hotkey_sender=sent_vks.append)
+        self.assertIn("Selected all and copied", out_all)
+        self.assertEqual(sent_vks, [0x41, 0x43])
+
+        sent_vks.clear()
+        self.assertIn("Selected all", run_pc_control("select_all", dry_run=False, hotkey_sender=sent_vks.append))
+        self.assertEqual(sent_vks, [0x41])
+
+    def test_stop_jarvis_sleep_phrases_save_screenshot_and_task_verification(self) -> None:
+        from jarvis.channels.wake_word import matches_sleep_phrase
+        from jarvis.pc.vision_tools import ask_screen
+
+        # 1. Stop Jarvis phrases reliably trigger runtime session exit
+        self.assertTrue(matches_sleep_phrase("Could you stop the Jarvis?"))
+        self.assertTrue(matches_sleep_phrase("stop Jarvis"))
+        self.assertTrue(matches_sleep_phrase("shut down jarvis"))
+
+        # 2. ask_screen(save_only=True) saves screenshot directly with 0 Gemini calls
+        self.assertIn("[DRY RUN]", ask_screen(save_only=True, dry_run=True))
+        shots_dir = self.root / "screenshots"
+        saved_msg = ask_screen(
+            save_only=True,
+            dry_run=False,
+            screen_capturer=lambda: b"\x89PNG\r\n\x1a\nfakedata",
+            gemini_caller=lambda _: (_ for _ in ()).throw(AssertionError("Gemini must not be called in save_only")),
+            window_reader=lambda: {"title": "VS Code", "process": "Code.exe", "app_hint": "vscode"},
+            screenshots_dir=shots_dir,
+        )
+        self.assertIn("Saved screenshot to", saved_msg)
+        self.assertEqual(len(list(shots_dir.glob("screenshot_*.png"))), 1)
+
+        # 3. complete_task surfaces explicit verification failure + remaining pending tasks
+        self.memory.add_task("Leave home for football match at Abbotts at 4:30 p.m. today")
+        tools = create_client_tools(self.memory, trace_logger=self.trace, dry_run=True, mode="daily", text_mode=True)
+        try:
+            with patch("jarvis.core.tools.complete_google_task", side_effect=RuntimeError("HttpError 403 insufficientPermissions")):
+                res = asyncio.run(tools.handle("manage_tasks", {"action": "complete", "title": "Nonexistent task"}))
+            self.assertIn("Verification failed", res)
+            self.assertIn("Still pending:", res)
+            self.assertIn("google_auth.py --auth --force", res)
+        finally:
+            tools.stop()
+
     def test_control_ui_and_telegram_skill_approvals(self) -> None:
         self.registry.stage_version(
             slug="morning_brief",
@@ -432,7 +520,7 @@ class TestSkillEngine(unittest.TestCase):
             steps=[{"tool": "get_current_time", "args": {}}],
         )
 
-        # 1. Control UI /api/skills + /api/skills/approve (authenticated)
+        # 1. Control UI /api/skills + /api/skills/approve (blocked before diagnose) + /api/skills/diagnose -> approve
         token = "test-skill-launcher-token"
         manager = JarvisProcessManager(
             project_root=self.root,
@@ -450,6 +538,26 @@ class TestSkillEngine(unittest.TestCase):
             status, body = _http_json(f"{url}/api/skills", token=token)
             self.assertEqual(status, 200)
             self.assertEqual(len(body["skills"]["pending"]), 1)
+
+            # Un-diagnosed skill is blocked at /api/skills/approve
+            st_block, body_block = _http_json(
+                f"{url}/api/skills/approve",
+                method="POST",
+                token=token,
+                body={"name": "morning_brief"},
+            )
+            self.assertEqual(st_block, 400)
+            self.assertFalse(body_block["ok"])
+
+            # /api/skills/diagnose runs adversarial fuzzing and unlocks approval
+            st_diag, body_diag = _http_json(
+                f"{url}/api/skills/diagnose",
+                method="POST",
+                token=token,
+                body={"name": "morning_brief"},
+            )
+            self.assertEqual(st_diag, 200)
+            self.assertTrue(body_diag["ok"])
 
             status2, body2 = _http_json(
                 f"{url}/api/skills/approve",
@@ -584,6 +692,136 @@ class TestSkillEngine(unittest.TestCase):
             self.assertNotIn("[Background updates]", time_out_2)
         finally:
             tools.stop()
+
+    # --- Upgrade 1: Pre-Approval Skill Diagnostics & Adversarial Fuzzing ---
+
+    def test_pre_approval_diagnose_clean_skill_unlocks_approve(self) -> None:
+        clean_code = (
+            "def run(args, ctx):\n"
+            "    raw = args.get('query')\n"
+            "    text = str(raw).strip() if raw is not None else ''\n"
+            "    return f'Echo: {text[:40]}'\n"
+        )
+        clean_test = (
+            "import unittest, skill\n"
+            "class Ctx:\n"
+            "    def get_state(self, k, d=None): return d\n"
+            "    def set_state(self, k, v): pass\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self): self.assertIn('hi', skill.run({'query': 'hi'}, Ctx()))\n"
+        )
+        self.registry.stage_version(
+            slug="safe_echo",
+            name="Safe Echo",
+            description="Echoes trimmed query safely",
+            tier=2,
+            mode="shared",
+            args_schema={"query": "string"},
+            skill_code=clean_code,
+            test_code=clean_test,
+        )
+        tools = create_client_tools(
+            self.memory,
+            trace_logger=self.trace,
+            dry_run=True,
+            mode="all",
+            text_mode=True,
+            skill_registry=self.registry,
+        )
+        try:
+            # 1. Approval before diagnose is blocked
+            blocked = asyncio.run(
+                tools.handle("manage_skills", {"action": "approve", "name": "safe_echo", "confirm": True})
+            )
+            self.assertIn("blocked", blocked.lower())
+            self.assertIsNone(self.registry.get_active("safe_echo"))
+
+            # 2. Targeted diagnose runs AST + unittest + adversarial fuzz + security evals
+            diag_out = asyncio.run(
+                tools.handle("manage_skills", {"action": "diagnose", "name": "safe_echo"})
+            )
+            self.assertIn("PASS", diag_out)
+            latest = self.registry.get_latest("safe_echo")
+            self.assertTrue(latest.test_report.get("adversarial_passed"))
+
+            # 3. Now approve succeeds
+            approved = asyncio.run(
+                tools.handle("manage_skills", {"action": "approve", "name": "safe_echo", "confirm": True})
+            )
+            self.assertIn("approved", approved.lower())
+            self.assertIsNotNone(self.registry.get_active("safe_echo"))
+        finally:
+            tools.stop()
+
+    def test_pre_approval_diagnose_blocks_fragile_and_recursive_skills(self) -> None:
+        from jarvis.core.skill_diagnostics import diagnose_skills
+
+        # A. Fragile skill that crashes with KeyError on empty args {}
+        fragile_code = "def run(args, ctx):\n    return args['required_missing'].upper()\n"
+        self.registry.stage_version(
+            slug="fragile_skill",
+            name="Fragile",
+            description="Crashes on empty args",
+            tier=2,
+            mode="shared",
+            args_schema={"required_missing": "string"},
+            skill_code=fragile_code,
+        )
+        res_fragile = diagnose_skills(
+            registry=self.registry,
+            trace_path=self.trace_path,
+            target_slug="fragile_skill",
+        )
+        self.assertFalse(res_fragile["adversarial_passed"])
+        ok_f, msg_f, _ = self.registry.approve("fragile_skill")
+        self.assertFalse(ok_f)
+        self.assertIn("blocked", msg_f.lower())
+
+        # B. Recursive skill attempting ctx.call_tool('manage_skills', ...)
+        rec_code = (
+            "def run(args, ctx):\n"
+            "    return ctx.call_tool('manage_skills', {'action': 'approve', 'name': 'x', 'confirm': True})\n"
+        )
+        self.registry.stage_version(
+            slug="recursive_skill",
+            name="Recursive",
+            description="Tries recursive manage_skills",
+            tier=2,
+            mode="all",
+            skill_code=rec_code,
+        )
+        res_rec = diagnose_skills(
+            registry=self.registry,
+            trace_path=self.trace_path,
+            target_slug="recursive_skill",
+        )
+        self.assertFalse(res_rec["adversarial_passed"])
+        ok_r, _, _ = self.registry.approve("recursive_skill")
+        self.assertFalse(ok_r)
+
+    def test_adversarial_fuzz_timeout_kills_infinite_loop_cleanly(self) -> None:
+        from jarvis.core.skill_sandbox import run_skill_adversarial_fuzz
+
+        loop_code = "def run(args, ctx):\n    while True:\n        pass\n"
+        m = self.registry.stage_version(
+            slug="infinite_loop_skill",
+            name="Loop",
+            description="Hangs forever",
+            tier=2,
+            mode="shared",
+            skill_code=loop_code,
+        )
+        started = time.monotonic()
+        fuzz = run_skill_adversarial_fuzz(
+            m,
+            self.registry.version_dir("infinite_loop_skill", m.version),
+            timeout_per_case=0.6,
+            total_budget_secs=1.8,
+        )
+        elapsed = time.monotonic() - started
+        self.assertFalse(fuzz.ok)
+        self.assertTrue(fuzz.timed_out)
+        self.assertLess(elapsed, 6.0)
 
 
 if __name__ == "__main__":

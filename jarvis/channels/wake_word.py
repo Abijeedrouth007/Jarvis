@@ -61,6 +61,15 @@ DEFAULT_SLEEP_PHRASES: tuple[str, ...] = (
     "standby mode",
     "that's all jarvis",
     "sleep mode",
+    "stop jarvis",
+    "stop the jarvis",
+    "jarvis stop",
+    "shut down jarvis",
+    "turn off jarvis",
+    "jarvis offline",
+    "go offline",
+    "exit jarvis",
+    "quit jarvis",
 )
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
@@ -632,6 +641,7 @@ class VadGeminiWakeDetector:
             raw_pcm = b"".join(self._speech_buffer)
             self._in_speech = False
             self._speech_buffer.clear()
+            self._pre_roll.clear()
             self._speech_bytes = 0
             self._silence_bytes = 0
             if speech_secs >= self.min_speech_secs:
@@ -666,16 +676,36 @@ class VadGeminiWakeDetector:
             return
         self._local_stop.clear()
         self.reset_vad()
+        self._stream_lock = getattr(self, "_stream_lock", threading.Lock())
+        self._active_stream: Any = None
+
+        def _close_stream_safe() -> None:
+            with self._stream_lock:
+                s = self._active_stream
+                self._active_stream = None
+            if s is not None:
+                try:
+                    s.stop()
+                except Exception:
+                    pass
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
         def _worker() -> None:
-            stream = None
             try:
                 stream = self._open_stream()
+                with self._stream_lock:
+                    self._active_stream = stream
                 stream.start()
                 while not self._local_stop.is_set() and not (
                     stop_event is not None and stop_event.is_set()
                 ):
-                    data, _overflowed = stream.read(self.chunk_frames)
+                    data, overflowed = stream.read(self.chunk_frames)
+                    if overflowed:
+                        self.reset_vad()
+                        continue
                     pcm = bytes(data)
                     if self.process_chunk(pcm):
                         on_wake()
@@ -683,16 +713,9 @@ class VadGeminiWakeDetector:
             except Exception:
                 pass
             finally:
-                if stream is not None:
-                    try:
-                        stream.stop()
-                    except Exception:
-                        pass
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+                _close_stream_safe()
 
+        self._close_stream_safe = _close_stream_safe
         self._thread = threading.Thread(
             target=_worker,
             name="jarvis-vad-gemini-wake",
@@ -701,8 +724,11 @@ class VadGeminiWakeDetector:
         self._thread.start()
 
     def stop(self, *, timeout: float = 2.0) -> None:
-        """Stop listening and wait until the microphone stream is fully released."""
+        """Stop listening and ensure the microphone stream is released before returning."""
         self._local_stop.set()
+        closer = getattr(self, "_close_stream_safe", None)
+        if callable(closer):
+            closer()
         thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=timeout)
@@ -896,8 +922,8 @@ def wait_for_wake(
         if hotkey_watcher is not None
         else Win32HotkeyWatcher(on_hotkey=lambda: _trigger("hotkey"))
     )
+    existing_cb = getattr(watcher, "_on_hotkey", None) if not owns_hotkey else None
     if not owns_hotkey:
-        existing_cb = getattr(watcher, "_on_hotkey", None)
         if existing_cb is None:
             watcher._on_hotkey = lambda: _trigger("hotkey")
         else:
@@ -919,6 +945,8 @@ def wait_for_wake(
             local_stop.wait(timeout=poll_interval)
     finally:
         local_stop.set()
+        if not owns_hotkey:
+            watcher._on_hotkey = existing_cb
         if detector is not None:
             try:
                 detector.stop()

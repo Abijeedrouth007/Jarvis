@@ -73,7 +73,7 @@ class TestN8nBridge(unittest.TestCase):
         with patch.dict(
             "os.environ",
             {
-                "N8N_WEBHOOK_URL": "https://abhirock009.app.n8n.cloud/webhook/jarvis-automation-hub",
+                "N8N_WEBHOOK_URL": "https://example.app.n8n.cloud/webhook/jarvis-automation-hub",
                 "N8N_WEBHOOK_SECRET": "top-secret-123",
                 "N8N_WHATSAPP_PHONE_NUMBER_ID": "1234567890",
             },
@@ -102,7 +102,7 @@ class TestN8nBridge(unittest.TestCase):
 
         with patch.dict(
             "os.environ",
-            {"N8N_WEBHOOK_URL": "https://abhirock009.app.n8n.cloud/webhook/jarvis-automation-hub"},
+            {"N8N_WEBHOOK_URL": "https://example.app.n8n.cloud/webhook/jarvis-automation-hub"},
             clear=False,
         ), patch("jarvis.integrations.n8n_bridge.requests.post", return_value=mock_resp):
             res = trigger_n8n_automation(
@@ -122,7 +122,7 @@ class TestN8nBridge(unittest.TestCase):
 
         with patch.dict(
             "os.environ",
-            {"N8N_WEBHOOK_URL": "https://abhirock009.app.n8n.cloud/webhook/jarvis-automation-hub"},
+            {"N8N_WEBHOOK_URL": "https://example.app.n8n.cloud/webhook/jarvis-automation-hub"},
             clear=False,
         ), patch("jarvis.integrations.n8n_bridge.requests.post", return_value=mock_resp) as mock_post:
             res = trigger_n8n_automation(
@@ -181,7 +181,7 @@ class TestN8nBridge(unittest.TestCase):
 
         with patch.dict(
             "os.environ",
-            {"N8N_WEBHOOK_URL": "https://abhirock009.app.n8n.cloud/webhook/jarvis-automation-hub"},
+            {"N8N_WEBHOOK_URL": "https://example.app.n8n.cloud/webhook/jarvis-automation-hub"},
             clear=False,
         ), patch("jarvis.integrations.n8n_bridge.requests.post", return_value=mock_resp) as mock_post:
             r_gmail = trigger_n8n_automation(action="summarize_unread", dry_run=False)
@@ -246,7 +246,7 @@ class TestN8nBridge(unittest.TestCase):
 
         with patch.dict(
             "os.environ",
-            {"N8N_WEBHOOK_URL": "https://abhirock009.app.n8n.cloud/webhook/jarvis-automation-hub"},
+            {"N8N_WEBHOOK_URL": "https://example.app.n8n.cloud/webhook/jarvis-automation-hub"},
             clear=False,
         ), patch("jarvis.integrations.n8n_bridge.requests.post", return_value=mock_resp):
             res = trigger_n8n_automation(

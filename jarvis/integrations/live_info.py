@@ -135,7 +135,14 @@ def fetch_weather(city: str, timeout: float = 6.0) -> str:
     feels_like = current.get("apparent_temperature")
     humidity = current.get("relative_humidity_2m")
     wind = current.get("wind_speed_10m")
-    code = int(current.get("weather_code", -1))
+    raw_code = current.get("weather_code")
+    try:
+        code = int(raw_code) if raw_code is not None else -1
+    except (TypeError, ValueError):
+        code = -1
+    if temp is None:
+        fallback = _fetch_weather_wttr(cleaned_city, timeout=timeout)
+        return fallback or f"I found {location_label}, but current temperature data was unavailable."
     condition = _WMO_WEATHER_CODES.get(code, "current conditions")
 
     return (

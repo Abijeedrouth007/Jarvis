@@ -28,6 +28,10 @@ DAILY_WRITE_TOOLS: frozenset[str] = frozenset(
         "add_calendar_event",
         "reschedule_calendar_event",
         "delete_calendar_event",
+        "manage_notes",
+        "manage_tasks",
+        "manage_calendar",
+        "trigger_n8n_automation",
     }
 )
 SHARED_READONLY_TOOLS: frozenset[str] = frozenset({"get_current_time"})
@@ -38,8 +42,10 @@ PC_ACTION_TOOLS: frozenset[str] = frozenset(
         "open_app",
         "open_folder",
         "open_website",
+        "open_target",
         "pc_control",
         "screen_cursor",
+        "handoff_gemini_task",
     }
 )
 

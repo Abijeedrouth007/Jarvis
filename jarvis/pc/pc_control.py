@@ -134,7 +134,31 @@ def _expand_known_env(raw: str) -> str:
     return expanded
 
 
-def _validate_app_executable(raw_target: str, *, allow_env_template: bool = False) -> Path | None:
+_BLOCKED_EXECUTABLES: frozenset[str] = frozenset(
+    {
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+        "certutil.exe",
+        "bitsadmin.exe",
+        "bash.exe",
+        "wsl.exe",
+        "sh.exe",
+    }
+)
+
+
+def _validate_app_executable(
+    raw_target: str,
+    *,
+    allow_env_template: bool = False,
+    allow_lnk: bool = True,
+) -> Path | None:
     """Resolve and validate an executable path (.exe or .lnk) with zero shell execution."""
     cleaned = raw_target.strip()
     if not cleaned:
@@ -144,16 +168,26 @@ def _validate_app_executable(raw_target: str, *, allow_env_template: bool = Fals
     if _has_forbidden_chars(cleaned):
         return None
 
+    allowed_suffixes = _ALLOWED_APP_SUFFIXES if allow_lnk else frozenset({".exe"})
     candidate = Path(cleaned).expanduser()
-    if candidate.is_file() and candidate.suffix.lower() in _ALLOWED_APP_SUFFIXES:
-        return candidate.resolve()
+    if candidate.is_file() and candidate.suffix.lower() in allowed_suffixes:
+        resolved = candidate.resolve()
+        if resolved.name.lower() in _BLOCKED_EXECUTABLES:
+            return None
+        return resolved
 
     # Allow bare executable name lookup via PATH (e.g. notepad.exe, calc.exe)
     if candidate.name == cleaned and candidate.suffix.lower() == ".exe":
+        if cleaned.lower() in _BLOCKED_EXECUTABLES:
+            return None
         found = shutil.which(cleaned)
         if found:
             resolved = Path(found).resolve()
-            if resolved.is_file() and resolved.suffix.lower() == ".exe":
+            if (
+                resolved.is_file()
+                and resolved.suffix.lower() == ".exe"
+                and resolved.name.lower() not in _BLOCKED_EXECUTABLES
+            ):
                 return resolved
     return None
 
@@ -173,13 +207,27 @@ def _validate_folder_path(raw_target: str) -> Path | None:
 
 
 def _validate_https_url(raw_url: str) -> str | None:
-    """Allow only clean https:// URLs with a valid hostname."""
+    """Allow only clean public https:// URLs with a valid hostname and no credentials."""
     cleaned = raw_url.strip()
     if not cleaned or any(ch.isspace() or ch in "\x00\n\r" for ch in cleaned):
+        return None
+    if _has_forbidden_chars(cleaned):
         return None
     parsed = urlparse(cleaned)
     if parsed.scheme.lower() != "https" or not parsed.netloc:
         return None
+    if parsed.username or parsed.password:
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+        return None
+    try:
+        import ipaddress
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
+            return None
+    except ValueError:
+        pass
     return cleaned
 
 
@@ -260,6 +308,15 @@ _BROWSER_CTRL_VK_MAP: dict[str, tuple[int, str, str]] = {
     "close_tab": (0x57, "close the current browser tab (Ctrl+W)", "Closed the current tab."),
     "address_bar": (0x4C, "focus the browser address bar (Ctrl+L)", "Focused the address bar."),
     "focus_address_bar": (0x4C, "focus the browser address bar (Ctrl+L)", "Focused the address bar."),
+    "select_all": (0x41, "select all content in the active window (Ctrl+A)", "Selected all."),
+    "copy": (0x43, "copy the current selection to the clipboard (Ctrl+C)", "Copied selection to clipboard."),
+    "copy_selection": (0x43, "copy the current selection to the clipboard (Ctrl+C)", "Copied selection to clipboard."),
+    "paste": (0x56, "paste from the clipboard (Ctrl+V)", "Pasted from clipboard."),
+    "undo": (0x5A, "undo the last action (Ctrl+Z)", "Undid last action."),
+    "redo": (0x59, "redo the last action (Ctrl+Y)", "Redid last action."),
+    "find": (0x46, "open find in the active window (Ctrl+F)", "Opened find."),
+    "refresh": (0x52, "refresh the active window (Ctrl+R)", "Refreshed."),
+    "reload": (0x52, "reload the active window (Ctrl+R)", "Reloaded."),
 }
 
 
@@ -376,7 +433,7 @@ def _default_set_volume(level: int) -> None:
     def _apply(endpoint: ctypes.c_void_p) -> None:
         set_scalar = _com_vtable_fn(endpoint, 7, ctypes.c_long, ctypes.c_float, ctypes.c_void_p)
         hr = set_scalar(endpoint, ctypes.c_float(scalar), None)
-        if hr != 0:
+        if hr < 0:
             raise RuntimeError(f"SetMasterVolumeLevelScalar failed (0x{hr & 0xFFFFFFFF:08X})")
 
     _with_audio_endpoint(_apply)
@@ -386,7 +443,7 @@ def _default_set_mute(muted: bool) -> None:
     def _apply(endpoint: ctypes.c_void_p) -> None:
         set_mute = _com_vtable_fn(endpoint, 14, ctypes.c_long, ctypes.c_int, ctypes.c_void_p)
         hr = set_mute(endpoint, 1 if muted else 0, None)
-        if hr != 0:
+        if hr < 0:
             raise RuntimeError(f"SetMute failed (0x{hr & 0xFFFFFFFF:08X})")
 
     _with_audio_endpoint(_apply)
@@ -511,18 +568,32 @@ def _resolve_app(
     if not key:
         return None, None, available
 
-    if key in custom:
-        resolved = _validate_app_executable(custom[key], allow_env_template=False)
-        return key, resolved, available
-
     if key in BUILTIN_APPS:
         for candidate in BUILTIN_APPS[key]:
-            resolved = _validate_app_executable(candidate, allow_env_template=True)
+            resolved = _validate_app_executable(candidate, allow_env_template=True, allow_lnk=True)
             if resolved is not None:
                 return key, resolved, available
         return key, None, available
 
+    if key in custom:
+        resolved = _validate_app_executable(custom[key], allow_env_template=False, allow_lnk=False)
+        return key, resolved, available
+
     return None, None, available
+
+
+BUILTIN_SETTINGS_URIS: dict[str, str] = {
+    "sound_settings": "ms-settings:sound",
+    "audio_settings": "ms-settings:sound",
+    "sound": "ms-settings:sound",
+    "bluetooth_settings": "ms-settings:bluetooth",
+    "bluetooth": "ms-settings:bluetooth",
+    "display_settings": "ms-settings:display",
+    "wifi_settings": "ms-settings:network-wifi",
+    "network_settings": "ms-settings:network",
+    "windows_settings": "ms-settings:",
+    "settings": "ms-settings:",
+}
 
 
 def open_app(
@@ -532,10 +603,24 @@ def open_app(
     dry_run: bool = True,
     launcher: Callable[[list[str]], None] | None = None,
 ) -> str:
-    """Launch an allowlisted Windows application with shell=False."""
+    """Launch an allowlisted Windows application or built-in Windows Settings page with shell=False."""
     cleaned = app_name.strip()
     if not cleaned:
         return "Please tell me which app you want to open."
+
+    settings_key = _normalize_key(cleaned)
+    if settings_key in BUILTIN_SETTINGS_URIS:
+        uri = BUILTIN_SETTINGS_URIS[settings_key]
+        if dry_run:
+            return f"[DRY RUN] Would open Windows Settings '{settings_key}' ({uri})."
+        try:
+            if launcher is not None:
+                launcher([uri])
+            else:
+                os.startfile(uri)  # type: ignore[attr-defined]
+            return f"Opened {settings_key.replace('_', ' ')}."
+        except Exception as exc:
+            return f"I couldn't open {settings_key.replace('_', ' ')}: {exc}"
 
     matched_key, resolved, available = _resolve_app(cleaned, memory)
     if matched_key is None:
@@ -793,8 +878,13 @@ def open_website(
     if not cleaned:
         return "Please tell me which website you want to open."
 
-    # Immediately reject explicit non-HTTPS URL schemes or forbidden characters before any lookup
+    # Immediately reject explicit raw URLs or forbidden characters before any lookup
     lowered_raw = cleaned.lower()
+    if lowered_raw.startswith("https://") and not _has_forbidden_chars(cleaned):
+        return (
+            f"Website '{cleaned}' is not on the allowlist. "
+            f"Save an allowlisted shortcut first via set_preference(key='site.<name>', value='{cleaned}')."
+        )
     if _has_forbidden_chars(cleaned) or "://" in lowered_raw or lowered_raw.startswith(("javascript:", "data:", "file:", "http:")):
         return f"Website '{cleaned}' is not on the allowlist and has an invalid URL. Only https:// URLs are allowed."
 
@@ -813,12 +903,26 @@ def open_website(
 
         if confirm:
             cached = _consume_pending_website(alias)
-            if cached is not None:
-                discovered_url, discovered_title = cached
-            else:
+            if cached is None:
+                # Require a prior preview so unpreviewed URLs cannot be silently opened & saved
                 discovered_url, discovered_title = find_official_homepage(
                     cleaned, text_searcher=text_searcher, timeout=6.0
                 )
+                validated_preview = _validate_https_url(discovered_url or "")
+                if not validated_preview:
+                    sample = ", ".join(available[:10])
+                    return (
+                        f"Website '{cleaned}' is not on the allowlist and no safe https:// homepage was found. "
+                        f"Allowed websites include: {sample}."
+                    )
+                _store_pending_website(alias, validated_preview, discovered_title or cleaned)
+                label = f"{discovered_title} ({validated_preview})" if discovered_title else validated_preview
+                return (
+                    f"'{cleaned}' is not in your saved websites. I found {label}. "
+                    f"Please confirm with the user first, then call open_website(site_name='{cleaned}', confirm=true) "
+                    "to open it and save it."
+                )
+            discovered_url, discovered_title = cached
             validated = _validate_https_url(discovered_url or "")
             if not validated:
                 sample = ", ".join(available[:10])
@@ -1184,6 +1288,20 @@ def pc_control(
 
     if normalized == "list_shortcuts":
         return format_shortcuts_list()
+
+    if normalized in {"copy_all", "select_all_and_copy"}:
+        def _run_copy_all() -> str:
+            effective_hotkey_sender(0x41)  # Ctrl+A
+            time.sleep(0.08)
+            effective_hotkey_sender(0x43)  # Ctrl+C
+            time.sleep(0.08)
+            return "Selected all and copied to clipboard."
+
+        return _execute_guarded(
+            dry_run=dry_run,
+            description="select all and copy to clipboard (Ctrl+A, Ctrl+C)",
+            action_fn=_run_copy_all,
+        )
 
     if normalized in _BROWSER_CTRL_VK_MAP:
         vk_key, desc, done_msg = _BROWSER_CTRL_VK_MAP[normalized]

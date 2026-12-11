@@ -39,7 +39,10 @@ def add_google_task(
             if not body.get("notes"):
                 body["notes"] = f"Scheduled for: {due_time.strip()}"
         except Exception:
-            body["notes"] = f"Due: {due_time.strip()}"
+            if body.get("notes"):
+                body["notes"] = f"{body['notes']}\nDue: {due_time.strip()}"
+            else:
+                body["notes"] = f"Due: {due_time.strip()}"
 
     tasks_svc = service or get_tasks_service(interactive=False)
     tasks_svc.tasks().insert(tasklist="@default", body=body).execute()
@@ -82,7 +85,7 @@ def complete_google_task(
         return "Please provide the task title to complete."
 
     tasks_svc = service or get_tasks_service(interactive=False)
-    open_tasks = list_google_tasks(include_completed=False, service=tasks_svc)
+    open_tasks = list_google_tasks(include_completed=False, max_results=50, service=tasks_svc)
     for task in open_tasks:
         task_title = str(task.get("title", ""))
         if needle in task_title.lower():
@@ -107,7 +110,7 @@ def delete_google_task(
         return "Please provide the task title to delete."
 
     tasks_svc = service or get_tasks_service(interactive=False)
-    tasks = list_google_tasks(include_completed=True, service=tasks_svc)
+    tasks = list_google_tasks(include_completed=True, max_results=50, service=tasks_svc)
     match = next((t for t in tasks if needle in str(t.get("title", "")).lower()), None)
     if match is None:
         return f"No Google Task matched '{title}'."

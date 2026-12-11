@@ -60,6 +60,7 @@ class TestDualJarvisModes(unittest.TestCase):
                 "read_clipboard",
                 "ask_screen",
                 "screen_cursor",
+                "handoff_gemini_task",
             ):
                 self.assertNotIn(pc_only, daily_names)
                 self.assertIn(pc_only, pc_names)
@@ -139,6 +140,7 @@ class TestDualJarvisModes(unittest.TestCase):
         self.assertNotIn("read_clipboard", daily_prompt)
         self.assertNotIn("ask_screen", daily_prompt)
         self.assertNotIn("screen_cursor", daily_prompt)
+        self.assertNotIn("handoff_gemini_task", daily_prompt)
         self.assertIn("Secret personal note", daily_prompt)
 
         self.assertIn("PC Controller", pc_prompt)
@@ -146,6 +148,7 @@ class TestDualJarvisModes(unittest.TestCase):
         self.assertIn("read_clipboard", pc_prompt)
         self.assertIn("ask_screen", pc_prompt)
         self.assertIn("screen_cursor", pc_prompt)
+        self.assertIn("handoff_gemini_task", pc_prompt)
         self.assertIn("What's next?", pc_prompt)
         self.assertIn("site.docs", pc_prompt)
         self.assertNotIn("Secret personal note", pc_prompt)
@@ -254,6 +257,40 @@ class TestDualJarvisModes(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             parse_text_command("scroll sideways")
+        # Gemini Task Mode CLI shortcuts
+        self.assertEqual(
+            parse_text_command("gtask Summarize my unread emails every morning"),
+            ("handoff_gemini_task", {"goal": "Summarize my unread emails every morning", "confirm": False}),
+        )
+        self.assertEqual(
+            parse_text_command("gtask confirm Summarize my unread emails every morning"),
+            ("handoff_gemini_task", {"goal": "Summarize my unread emails every morning", "confirm": True}),
+        )
+        self.assertEqual(
+            parse_text_command("gtasks"),
+            ("handoff_gemini_task", {"action": "list"}),
+        )
+        self.assertEqual(
+            parse_text_command("gtask link 3 gdoc:Morning Brief"),
+            (
+                "handoff_gemini_task",
+                {"action": "link_report", "handoff_id": 3, "report_target": "gdoc:Morning Brief"},
+            ),
+        )
+        self.assertEqual(
+            parse_text_command("brief"),
+            ("manage_tasks", {"action": "briefing", "include_gemini_report": True}),
+        )
+        self.assertEqual(
+            parse_text_command("schedule today"),
+            ("manage_tasks", {"action": "briefing", "include_gemini_report": True}),
+        )
+        with self.assertRaises(ValueError):
+            parse_text_command("gtask")
+        with self.assertRaises(ValueError):
+            parse_text_command("gtask confirm")
+        with self.assertRaises(ValueError):
+            parse_text_command("gtask link abc gdoc:Brief")
 
     def test_cli_wake_flags(self) -> None:
         parser = build_arg_parser()

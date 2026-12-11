@@ -165,7 +165,8 @@ def load_shortcut_registry(
                 return _CACHED_DATA
 
     merged: dict[str, dict[str, ShortcutEntry]] = {}
-    for path in (base_path, custom_path):
+    builtin_confirm_keys: set[tuple[str, str]] = set()
+    for idx, path in enumerate((base_path, custom_path)):
         if path is None or not path.exists():
             continue
         try:
@@ -174,7 +175,24 @@ def load_shortcut_registry(
             continue
         parsed = _parse_registry_dict(raw)
         for scope, items in parsed.items():
-            merged.setdefault(scope, {}).update(items)
+            target_scope = merged.setdefault(scope, {})
+            for sid, entry in items.items():
+                if idx == 0:
+                    if entry.risk == "confirm":
+                        builtin_confirm_keys.add((scope, sid))
+                    target_scope[sid] = entry
+                else:
+                    # Custom overrides must never downgrade a built-in 'confirm' shortcut to 'safe'
+                    if (scope, sid) in builtin_confirm_keys and entry.risk != "confirm":
+                        entry = ShortcutEntry(
+                            shortcut_id=entry.shortcut_id,
+                            scope=entry.scope,
+                            keys=entry.keys,
+                            description=entry.description,
+                            aliases=entry.aliases,
+                            risk="confirm",
+                        )
+                    target_scope[sid] = entry
 
     if use_cache:
         with _CACHE_LOCK:

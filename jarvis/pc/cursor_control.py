@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import math
+import os
 import re
 import sys
 import threading
@@ -113,6 +114,36 @@ DESTRUCTIVE_KEYWORDS: tuple[str, ...] = (
     "restart",
     "sign out",
     "log out",
+    "confirm",
+    "submit",
+    "transfer",
+    "wire",
+    "authorize",
+    "approve",
+    "grant",
+    "execute",
+    "install",
+    "reset",
+    "wipe",
+    "revoke",
+    "publish",
+    "merge",
+)
+
+_SENSITIVE_FOREGROUND_EXES: frozenset[str] = frozenset(
+    {
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "wt.exe",
+        "windowsterminal.exe",
+        "bash.exe",
+        "wsl.exe",
+        "1password.exe",
+        "bitwarden.exe",
+        "keepass.exe",
+        "keepassxc.exe",
+    }
 )
 
 _DESTRUCTIVE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
@@ -359,7 +390,10 @@ def refine_prompt_text(
     if not cleaned:
         return "", "none"
 
-    win_title = str((active_window or {}).get("title") or "").strip()
+    from jarvis.core.redactor import redact_secrets
+
+    win_title = redact_secrets(str((active_window or {}).get("title") or "").strip())
+    safe_cleaned = redact_secrets(cleaned)
     win_ctx = f" Target app/window: {win_title}." if win_title else ""
     system_msg = (
         "You are an expert prompt engineer. Rewrite the user's rough request into a clear, structured, "
@@ -374,14 +408,12 @@ def refine_prompt_text(
 
             active_router = LLMRouter()
         resp = active_router.complete(
-            messages=[
-                {"role": "system", "content": system_msg},
-                {"role": "user", "content": cleaned},
-            ],
+            system_prompt=system_msg,
+            user_prompt=safe_cleaned,
             profile="fast",
             temperature=0.3,
             max_tokens=500,
-            timeout=15.0,
+            timeout_budget=15.0,
         )
         refined = _strip_prompt_wrappers(getattr(resp, "text", "") or "")
         if refined:
@@ -455,11 +487,17 @@ def screen_cursor(
 
     # Paste / type action: optional refine -> save to clipboard -> optional click target -> Ctrl+V -> optional Enter
     if normalized in {"paste", "type"}:
+        fg_win = _safe_read_window(effective_window_reader)
+        fg_exe = os.path.basename(str(fg_win.get("process") or "").strip()).lower()
+        if fg_exe in _SENSITIVE_FOREGROUND_EXES and not confirm:
+            return (
+                f"Blocked: active window '{fg_exe}' is a terminal or sensitive app. "
+                "Please ask the user to confirm before pasting or typing with confirm=true."
+            )
         final_text = cleaned_text
         refiner_provider = ""
         if cleaned_text and refine:
-            win_info = _safe_read_window(effective_window_reader)
-            final_text, refiner_provider = effective_refiner(cleaned_text, win_info)
+            final_text, refiner_provider = effective_refiner(cleaned_text, fg_win)
 
         # If no target specified, paste directly into currently focused text area
         if not cleaned_target and (x is None or y is None):

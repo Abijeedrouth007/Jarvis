@@ -330,6 +330,29 @@ class TaskOrchestrator:
                 decisions_evaluator=self._decisions_evaluator,
             )
 
+            if blueprint.rejected_tools and not steps_dicts:
+                err_msg = (
+                    "Planner proposed unsupported tool(s): "
+                    + ", ".join(blueprint.rejected_tools)
+                )
+                updated = self.memory.update_task_plan(
+                    plan_id,
+                    status="blocked",
+                    requires_approval=True,
+                    provider=blueprint.provider,
+                    model=blueprint.model,
+                    answer_summary=blueprint.answer_summary,
+                    approval_summary=blueprint.approval_summary,
+                    steps=[],
+                    policy=policy.to_dict(),
+                    error=err_msg,
+                    expected_status="drafting",
+                )
+                self._log("task_plan_blocked", plan_id=plan_id, mode=mode, error=err_msg)
+                if updated and self.on_plan_ready:
+                    self.on_plan_ready(updated)
+                return
+
             if not policy.allowed:
                 updated = self.memory.update_task_plan(
                     plan_id,
@@ -342,6 +365,7 @@ class TaskOrchestrator:
                     steps=steps_dicts,
                     policy=policy.to_dict(),
                     error="; ".join(policy.blocked_steps),
+                    expected_status="drafting",
                 )
                 self._log(
                     "task_plan_blocked",
@@ -373,7 +397,10 @@ class TaskOrchestrator:
                     steps=[],
                     policy=policy.to_dict(),
                     result={"auto_delivered": True, "steps_executed": 0},
+                    expected_status="drafting",
                 )
+                if updated is None:
+                    return
                 self._log("task_plan_auto_completed", plan_id=plan_id, provider=blueprint.provider)
             else:
                 updated = self.memory.update_task_plan(
@@ -388,7 +415,10 @@ class TaskOrchestrator:
                     steps=steps_dicts,
                     policy=policy.to_dict(),
                     ttl_secs=self.default_ttl_secs,
+                    expected_status="drafting",
                 )
+                if updated is None:
+                    return
                 self._log(
                     "task_plan_ready_for_approval",
                     plan_id=plan_id,
@@ -422,7 +452,11 @@ class TaskOrchestrator:
                     pass
         except Exception as exc:
             err = redact_secrets(str(exc))
-            self.memory.update_task_plan(plan_id, status="failed", error=err)
+            updated_err = self.memory.update_task_plan(
+                plan_id, status="failed", error=err, expected_status="drafting"
+            )
+            if updated_err is None:
+                return
             self._log("task_plan_failed", plan_id=plan_id, error=err)
             if self.notifications is not None:
                 self.notifications.push(
@@ -471,11 +505,23 @@ class TaskOrchestrator:
             raw_args = step.get("args") if isinstance(step.get("args"), dict) else {}
             call_args = dict(raw_args)
             # Explicit human approval unlocks confirm-gated tools while DRY_RUN stays enforced inside tools.py.
-            if tool_name in {"delete_calendar_event", "open_website", "pc_control", "screen_cursor"}:
+            if tool_name in {
+                "delete_calendar_event",
+                "open_website",
+                "pc_control",
+                "screen_cursor",
+                "handoff_gemini_task",
+            }:
                 call_args["confirm"] = True
+            if tool_name == "handoff_gemini_task":
+                call_args.setdefault("plan_id", plan_id)
+                if plan.get("tainted"):
+                    call_args["tainted"] = True
 
             try:
                 output = str(tool_executor(tool_name, call_args))
+                if output.startswith("Sorry, I ran into an error while running "):
+                    raise RuntimeError(output)
                 step_outputs.append(
                     {"step": idx, "tool": tool_name, "ok": True, "output": redact_secrets(output)}
                 )
@@ -582,8 +628,10 @@ def make_sync_client_tool_executor(client_tools: Any) -> Callable[[str, dict[str
         t = threading.Thread(target=_runner, daemon=True)
         t.start()
         t.join(timeout=30.0)
+        if t.is_alive():
+            raise TimeoutError(f"Tool '{tool_name}' timed out after 30s.")
         if err_box:
             raise err_box[0]
-        return str(result_box[0]) if result_box else "Tool timed out."
+        return str(result_box[0]) if result_box else ""
 
     return _run

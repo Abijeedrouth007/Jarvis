@@ -36,9 +36,12 @@ class TraceLogger:
         with self._lock:
             if event in {"transcript", "tool_call", "skill_event", "error", "disconnect"}:
                 self._recent.append(dict(entry))
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
         return entry
 
     def recent_context(

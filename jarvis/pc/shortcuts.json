@@ -158,7 +158,7 @@
       "keys": ["ctrl", "oem_3"],
       "description": "toggle integrated terminal",
       "aliases": ["toggle terminal", "open terminal", "show terminal"],
-      "risk": "safe"
+      "risk": "confirm"
     },
     "toggle_sidebar": {
       "keys": ["ctrl", "b"],

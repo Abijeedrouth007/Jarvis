@@ -286,7 +286,7 @@ class LLMRouter:
             payload["max_completion_tokens"] = min(int(max_tokens), 1024)
             payload["reasoning_effort"] = "low"
 
-        if json_mode and spec.name in {"zai", "openrouter", "nvidia_nim", "ollama"}:
+        if json_mode and spec.name in {"zai", "openrouter", "nvidia_nim", "ollama", "groq"}:
             payload["response_format"] = {"type": "json_object"}
 
         headers: dict[str, str] = {"Content-Type": "application/json", **spec.extra_headers}
@@ -301,10 +301,14 @@ class LLMRouter:
         )
         resp.raise_for_status()
         data = resp.json()
+        if not isinstance(data, dict):
+            raise ValueError(f"{spec.name} returned non-object JSON")
         choices = data.get("choices") or []
         if not choices or not isinstance(choices[0], dict):
             raise ValueError(f"{spec.name} returned empty choices")
         msg = choices[0].get("message") or {}
+        if not isinstance(msg, dict):
+            raise ValueError(f"{spec.name} returned malformed message")
         content = str(msg.get("content") or "").strip()
         reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
         if not content:
@@ -345,8 +349,10 @@ class LLMRouter:
         )
         resp.raise_for_status()
         data = resp.json()
+        if not isinstance(data, dict):
+            raise ValueError("gemini returned non-object JSON")
         candidates = data.get("candidates") or []
-        if not candidates:
+        if not candidates or not isinstance(candidates[0], dict):
             raise ValueError("gemini returned empty candidates")
         parts = (candidates[0].get("content") or {}).get("parts") or []
         text = "\n".join(str(p.get("text", "")).strip() for p in parts if p.get("text")).strip()
@@ -428,7 +434,7 @@ class LLMRouter:
                     )
                 except requests.HTTPError as exc:
                     status = getattr(getattr(exc, "response", None), "status_code", None)
-                    if status in _COOLDOWN_STATUS_CODES:
+                    if status in _COOLDOWN_STATUS_CODES or status in {401, 403}:
                         self._mark_cooldown(provider_name, key_idx)
                     attempts.append(
                         ProviderAttemptError(
@@ -437,8 +443,15 @@ class LLMRouter:
                             status_code=status,
                         )
                     )
-                except (requests.RequestException, ValueError, KeyError, json.JSONDecodeError) as exc:
-                    if provider_name == "ollama":
+                except (
+                    requests.RequestException,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    AttributeError,
+                    json.JSONDecodeError,
+                ) as exc:
+                    if isinstance(exc, (requests.Timeout, requests.ConnectionError)) or provider_name == "ollama":
                         self._mark_cooldown(provider_name, key_idx, seconds=min(self.cooldown_secs, 30.0))
                     attempts.append(ProviderAttemptError(provider_name, type(exc).__name__))
 

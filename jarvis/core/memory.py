@@ -65,6 +65,21 @@ CREATE TABLE IF NOT EXISTS task_plans (
 
 CREATE INDEX IF NOT EXISTS idx_task_plans_status ON task_plans(status, id DESC);
 
+CREATE TABLE IF NOT EXISTS gemini_handoffs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id INTEGER NULL REFERENCES task_plans(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    prompt_redacted TEXT NOT NULL,
+    is_scheduled INTEGER NOT NULL DEFAULT 0,
+    report_target TEXT NULL,
+    status TEXT NOT NULL DEFAULT 'staged',
+    created_at TEXT NOT NULL,
+    last_read_at TEXT NULL,
+    last_report_hash TEXT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_gemini_handoffs_created ON gemini_handoffs(id DESC);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
     content,
     content='notes',
@@ -146,12 +161,24 @@ class JarvisMemory:
             for stmt in _split_sql_statements(_SCHEMA_SQL):
                 conn.execute(stmt)
 
+            self._migrate_gemini_handoffs_unlocked(conn)
             self._migrate_from_legacy_json_unlocked(conn)
 
             conn.execute(
                 "INSERT OR IGNORE INTO preferences(key, value, updated_at) VALUES (?, ?, ?);",
                 ("user_name", self.default_user_name, self._now_iso()),
             )
+
+    def _migrate_gemini_handoffs_unlocked(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add Part-2 freshness columns to existing gemini_handoffs tables."""
+        cols = {
+            str(r["name"]).lower()
+            for r in conn.execute("PRAGMA table_info(gemini_handoffs);").fetchall()
+        }
+        if "last_read_at" not in cols:
+            conn.execute("ALTER TABLE gemini_handoffs ADD COLUMN last_read_at TEXT NULL;")
+        if "last_report_hash" not in cols:
+            conn.execute("ALTER TABLE gemini_handoffs ADD COLUMN last_report_hash TEXT NULL;")
 
     def _migrate_from_legacy_json_unlocked(self, conn: sqlite3.Connection) -> None:
         """One-time non-destructive migration from legacy memory.json into SQLite."""
@@ -317,11 +344,20 @@ class JarvisMemory:
         """Extract safe word tokens from arbitrary natural-language input for FTS5."""
         return _TOKEN_RE.findall(query)
 
+    @staticmethod
+    def _escape_like(needle: str) -> str:
+        return needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    @staticmethod
+    def _is_ascii_digits(raw: str) -> bool:
+        return bool(raw) and raw.isascii() and raw.isdigit()
+
     # --- Notes ---
 
     def purge_expired_notes(self, ttl_hours: int = 24, now: datetime | None = None) -> int:
         """Remove ephemeral notes older than `ttl_hours`. Returns count removed."""
-        cutoff = (now or datetime.now()) - timedelta(hours=ttl_hours)
+        ref_now = now or datetime.now()
+        cutoff = ref_now - timedelta(hours=ttl_hours)
         with self._write_tx() as conn:
             rows = conn.execute(
                 "SELECT id, created_at FROM notes WHERE durability = 'ephemeral';"
@@ -332,7 +368,10 @@ class JarvisMemory:
                     created_dt = datetime.fromisoformat(str(row["created_at"]))
                 except ValueError:
                     continue
-                if created_dt < cutoff:
+                # Normalize naive vs tz-aware comparisons safely
+                cmp_created = created_dt.replace(tzinfo=None) if created_dt.tzinfo is not None and cutoff.tzinfo is None else created_dt
+                cmp_cutoff = cutoff.replace(tzinfo=None) if cutoff.tzinfo is not None and cmp_created.tzinfo is None else cutoff
+                if cmp_created < cmp_cutoff:
                     expired_ids.append(int(row["id"]))
 
             for note_id in expired_ids:
@@ -389,12 +428,12 @@ class JarvisMemory:
                 ).fetchall()
 
             if not rows:
-                like_pattern = f"%{cleaned.lower()}%"
+                like_pattern = f"%{self._escape_like(cleaned.lower())}%"
                 rows = conn.execute(
                     """
                     SELECT id, content, durability, created_at
                     FROM notes
-                    WHERE LOWER(content) LIKE ?
+                    WHERE LOWER(content) LIKE ? ESCAPE '\\'
                     ORDER BY id DESC;
                     """,
                     (like_pattern,),
@@ -407,10 +446,10 @@ class JarvisMemory:
         raw = str(query).strip()
         if not raw:
             return None
-        needle = raw.lower()
+        needle = self._escape_like(raw.lower())
         with self._write_tx() as conn:
             row: sqlite3.Row | None = None
-            if raw.isdigit():
+            if self._is_ascii_digits(raw):
                 row = conn.execute(
                     "SELECT id, content, durability, created_at FROM notes WHERE id = ?;",
                     (int(raw),),
@@ -418,7 +457,7 @@ class JarvisMemory:
             if row is None:
                 row = conn.execute(
                     "SELECT id, content, durability, created_at FROM notes "
-                    "WHERE LOWER(content) LIKE ? ORDER BY id ASC LIMIT 1;",
+                    "WHERE LOWER(content) LIKE ? ESCAPE '\\' ORDER BY id ASC LIMIT 1;",
                     (f"%{needle}%",),
                 ).fetchone()
             if row is None:
@@ -450,14 +489,14 @@ class JarvisMemory:
         }
 
     def complete_task(self, title: str) -> dict[str, Any] | None:
-        needle = title.strip().lower()
+        needle = self._escape_like(title.strip().lower())
         if not needle:
             return None
         completed_at = self._now_iso()
         with self._write_tx() as conn:
             row = conn.execute(
                 "SELECT id, title, due_time, done, created_at, completed_at "
-                "FROM tasks WHERE done = 0 AND LOWER(title) LIKE ? ORDER BY id ASC LIMIT 1;",
+                "FROM tasks WHERE done = 0 AND LOWER(title) LIKE ? ESCAPE '\\' ORDER BY id ASC LIMIT 1;",
                 (f"%{needle}%",),
             ).fetchone()
             if row is None:
@@ -493,10 +532,10 @@ class JarvisMemory:
         raw = str(query).strip()
         if not raw:
             return None
-        needle = raw.lower()
+        needle = self._escape_like(raw.lower())
         with self._write_tx() as conn:
             row: sqlite3.Row | None = None
-            if raw.isdigit():
+            if self._is_ascii_digits(raw):
                 row = conn.execute(
                     "SELECT id, title, due_time, done, created_at, completed_at "
                     "FROM tasks WHERE id = ?;",
@@ -505,7 +544,7 @@ class JarvisMemory:
             if row is None:
                 row = conn.execute(
                     "SELECT id, title, due_time, done, created_at, completed_at "
-                    "FROM tasks WHERE LOWER(title) LIKE ? ORDER BY id ASC LIMIT 1;",
+                    "FROM tasks WHERE LOWER(title) LIKE ? ESCAPE '\\' ORDER BY id ASC LIMIT 1;",
                     (f"%{needle}%",),
                 ).fetchone()
             if row is None:
@@ -550,6 +589,7 @@ class JarvisMemory:
     # --- Prompt context ---
 
     def build_context_summary(self, max_notes: int = 10) -> str:
+        self.purge_expired_notes()
         with self._lock:
             conn = self._connect_unlocked()
             pref_rows = conn.execute(
@@ -693,6 +733,7 @@ class JarvisMemory:
         result: dict[str, Any] | None = None,
         error: str | None = None,
         ttl_secs: float | None = None,
+        expected_status: str | None = None,
     ) -> dict[str, Any] | None:
         sets: list[str] = ["updated_at = ?"]
         now = datetime.now()
@@ -741,7 +782,16 @@ class JarvisMemory:
 
         params.append(int(plan_id))
         with self._write_tx() as conn:
-            conn.execute(f"UPDATE task_plans SET {', '.join(sets)} WHERE id = ?;", params)
+            if expected_status is not None:
+                params.append(str(expected_status).strip().lower())
+                cur = conn.execute(
+                    f"UPDATE task_plans SET {', '.join(sets)} WHERE id = ? AND status = ?;",
+                    params,
+                )
+                if cur.rowcount == 0:
+                    return None
+            else:
+                conn.execute(f"UPDATE task_plans SET {', '.join(sets)} WHERE id = ?;", params)
             row = conn.execute("SELECT * FROM task_plans WHERE id = ?;", (int(plan_id),)).fetchone()
             return self._row_to_task_plan(row) if row is not None else None
 
@@ -855,6 +905,164 @@ class JarvisMemory:
             updated = conn.execute("SELECT * FROM task_plans WHERE id = ?;", (plan["id"],)).fetchone()
             assert updated is not None
             return self._row_to_task_plan(updated), "rejected"
+
+    # --- Consumer Gemini Task Mode Handoffs (Part 1 & Part 2 Ready) ---
+
+    @staticmethod
+    def _now_tz_iso() -> str:
+        return datetime.now().astimezone().isoformat(timespec="seconds")
+
+    @staticmethod
+    def _row_to_gemini_handoff(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        last_read_at = row["last_read_at"] if "last_read_at" in keys else None
+        last_report_hash = row["last_report_hash"] if "last_report_hash" in keys else None
+        return {
+            "id": int(row["id"]),
+            "plan_id": int(row["plan_id"]) if row["plan_id"] is not None else None,
+            "title": str(row["title"]),
+            "prompt_redacted": str(row["prompt_redacted"]),
+            "is_scheduled": bool(row["is_scheduled"]),
+            "report_target": str(row["report_target"]) if row["report_target"] is not None else None,
+            "status": str(row["status"]),
+            "created_at": str(row["created_at"]),
+            "last_read_at": str(last_read_at) if last_read_at is not None else None,
+            "last_report_hash": str(last_report_hash) if last_report_hash is not None else None,
+        }
+
+    def log_gemini_handoff(
+        self,
+        *,
+        title: str,
+        prompt_redacted: str,
+        status: str = "staged",
+        is_scheduled: bool = False,
+        plan_id: int | None = None,
+        report_target: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a redacted Gemini Task Mode handoff record atomically under BEGIN IMMEDIATE."""
+        cleaned_title = " ".join(str(title or "").split()).strip()
+        if not cleaned_title:
+            raise ValueError("Gemini handoff title cannot be empty.")
+        cleaned_prompt = str(prompt_redacted or "").strip()
+        if not cleaned_prompt:
+            raise ValueError("Gemini handoff prompt_redacted cannot be empty.")
+        norm_status = str(status or "staged").strip().lower()
+        if norm_status not in {"staged", "submitted", "aborted"}:
+            raise ValueError(
+                f"Invalid gemini handoff status {status!r}. Expected 'staged', 'submitted', or 'aborted'."
+            )
+        cleaned_report = str(report_target).strip() if report_target is not None else None
+        if cleaned_report == "":
+            cleaned_report = None
+        safe_plan_id = int(plan_id) if plan_id is not None else None
+        created_at = self._now_tz_iso()
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO gemini_handoffs("
+                "plan_id, title, prompt_redacted, is_scheduled, report_target, status, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?);",
+                (
+                    safe_plan_id,
+                    cleaned_title,
+                    cleaned_prompt,
+                    1 if is_scheduled else 0,
+                    cleaned_report,
+                    norm_status,
+                    created_at,
+                ),
+            )
+            handoff_id = int(cur.lastrowid)
+            row = conn.execute(
+                "SELECT * FROM gemini_handoffs WHERE id = ?;", (handoff_id,)
+            ).fetchone()
+            assert row is not None
+            return self._row_to_gemini_handoff(row)
+
+    def list_gemini_handoffs(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List recent Gemini Task Mode handoffs (newest first)."""
+        safe_limit = max(1, min(100, int(limit)))
+        with self._lock:
+            conn = self._connect_unlocked()
+            if status:
+                norm_status = str(status).strip().lower()
+                rows = conn.execute(
+                    "SELECT * FROM gemini_handoffs WHERE status = ? ORDER BY id DESC LIMIT ?;",
+                    (norm_status, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM gemini_handoffs ORDER BY id DESC LIMIT ?;",
+                    (safe_limit,),
+                ).fetchall()
+            return [self._row_to_gemini_handoff(r) for r in rows]
+
+    def link_gemini_handoff_report(
+        self,
+        handoff_id: int | str,
+        report_target: str,
+    ) -> dict[str, Any] | None:
+        """Bind a report_target (e.g. gdoc:... or file:...) to an existing gemini_handoffs row."""
+        raw_id = str(handoff_id).strip()
+        if not raw_id.isdigit():
+            raise ValueError("Handoff ID must be a positive integer.")
+        cleaned_target = str(report_target or "").strip()
+        if not cleaned_target:
+            raise ValueError("report_target cannot be empty.")
+        hid = int(raw_id)
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM gemini_handoffs WHERE id = ?;", (hid,)).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE gemini_handoffs SET report_target = ? WHERE id = ?;",
+                (cleaned_target, hid),
+            )
+            updated = conn.execute("SELECT * FROM gemini_handoffs WHERE id = ?;", (hid,)).fetchone()
+            assert updated is not None
+            return self._row_to_gemini_handoff(updated)
+
+    def mark_gemini_handoff_read(
+        self,
+        handoff_id: int,
+        *,
+        report_hash: str,
+        read_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Record last_read_at and last_report_hash for freshness & deduplication."""
+        ts = str(read_at).strip() if read_at else self._now_tz_iso()
+        cleaned_hash = str(report_hash or "").strip()
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM gemini_handoffs WHERE id = ?;", (int(handoff_id),)).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE gemini_handoffs SET last_read_at = ?, last_report_hash = ? WHERE id = ?;",
+                (ts, cleaned_hash, int(handoff_id)),
+            )
+            updated = conn.execute(
+                "SELECT * FROM gemini_handoffs WHERE id = ?;", (int(handoff_id),)
+            ).fetchone()
+            assert updated is not None
+            return self._row_to_gemini_handoff(updated)
+
+    def list_linked_gemini_handoffs(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        """List gemini_handoffs rows that have a non-empty report_target (newest first)."""
+        safe_limit = max(1, min(100, int(limit)))
+        with self._lock:
+            conn = self._connect_unlocked()
+            rows = conn.execute(
+                "SELECT * FROM gemini_handoffs "
+                "WHERE report_target IS NOT NULL AND TRIM(report_target) != '' "
+                "ORDER BY id DESC LIMIT ?;",
+                (safe_limit,),
+            ).fetchall()
+            return [self._row_to_gemini_handoff(r) for r in rows]
 
 
 def _split_sql_statements(sql: str) -> list[str]:

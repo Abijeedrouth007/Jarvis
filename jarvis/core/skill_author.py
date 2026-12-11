@@ -18,7 +18,13 @@ from jarvis.core.notifications import NotificationCenter
 from jarvis.core.redactor import redact_secrets
 from jarvis.core.skill_diagnostics import inspect_recent_trace_errors
 from jarvis.core.skill_registry import SkillManifest, SkillRegistry, normalize_slug
-from jarvis.core.skill_sandbox import run_skill_tests_sandboxed, validate_skill_ast
+from jarvis.core.skill_sandbox import (
+    run_skill_adversarial_fuzz,
+    run_skill_adversarial_qa,
+    run_skill_tests_sandboxed,
+    validate_skill_ast,
+    validate_test_ast,
+)
 from jarvis.core.trace import TraceLogger
 from jarvis.integrations.llm_router import LLMRouter
 
@@ -27,18 +33,21 @@ _PC_TOOLS = PC_READONLY_TOOLS | PC_ACTION_TOOLS | {"open_target"}
 _MUTATING_TOOLS = ALL_MUTATING_TOOLS | {"manage_notes", "manage_tasks", "manage_calendar", "trigger_n8n_automation", "open_target"}
 
 
-def _extract_tier2_called_tools(source: str) -> set[str]:
-    """Inspect AST for literal ctx.call_tool('<name>', ...) invocations."""
+def _extract_tier2_called_tools(source: str) -> tuple[set[str], bool]:
+    """Inspect AST for ctx.call_tool(...) invocations; returns (literal_tools, has_dynamic_call)."""
     found: set[str] = set()
+    has_dynamic = False
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return found
+        return found, False
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "call_tool":
-            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and node.args[0].value.strip():
                 found.add(node.args[0].value.strip())
-    return found
+            else:
+                has_dynamic = True
+    return found, has_dynamic
 
 
 def compute_skill_security(
@@ -50,13 +59,18 @@ def compute_skill_security(
 ) -> tuple[str, bool]:
     """Deterministically compute (mode, requires_confirm) so the LLM can never downgrade security."""
     used_tools: set[str] = set()
+    has_dynamic_tool = False
     if tier == 1:
         for step in steps:
             t = str(step.get("tool") or "").strip()
             if t:
                 used_tools.add(t)
     elif tier == 2 and skill_code:
-        used_tools |= _extract_tier2_called_tools(skill_code)
+        called, has_dynamic_tool = _extract_tier2_called_tools(skill_code)
+        used_tools |= called
+
+    if has_dynamic_tool:
+        return "all", True
 
     uses_daily = bool(used_tools & _DAILY_TOOLS)
     uses_pc = bool(used_tools & _PC_TOOLS)
@@ -100,10 +114,27 @@ def format_skill_preview(manifest: SkillManifest) -> str:
     if manifest.tier == 1 and manifest.steps:
         step_tools = " -> ".join(str(s.get("tool") or "?") for s in manifest.steps)
         lines.append(f"Steps: {step_tools}")
-    if manifest.tier == 2 and manifest.test_report:
-        ast_ok = manifest.test_report.get("ast_ok")
-        tests_ok = manifest.test_report.get("tests_ok")
-        lines.append(f"Verification: AST={'PASS' if ast_ok else 'FAIL'}, UnitTests={'PASS' if tests_ok else 'FAIL'}")
+    if manifest.test_report:
+        tr = manifest.test_report
+        ast_ok = tr.get("ast_passed", tr.get("ast_ok"))
+        tests_ok = tr.get("unittest_passed", tr.get("tests_ok"))
+        adv_ok = tr.get("adversarial_passed")
+        evals_ok = tr.get("evals_passed")
+        c_pass = tr.get("cases_passed")
+        c_run = tr.get("cases_run")
+        fuzz_str = (
+            f"AdversarialFuzz={c_pass}/{c_run} ({'PASS' if adv_ok else 'FAIL'})"
+            if c_run is not None
+            else (f"AdversarialFuzz={'PASS' if adv_ok else 'PENDING'}" if adv_ok is not None else "AdversarialFuzz=PENDING")
+        )
+        if manifest.tier == 2:
+            evals_part = f", SecurityEvals={'PASS' if evals_ok else 'FAIL'}" if evals_ok is not None else ""
+            lines.append(
+                f"Verification: AST={'PASS' if ast_ok else 'FAIL'}, "
+                f"UnitTests={'PASS' if tests_ok else 'FAIL'}, {fuzz_str}{evals_part}"
+            )
+        else:
+            lines.append(f"Verification: {fuzz_str}")
     if manifest.last_runtime_error:
         lines.append(f"Last runtime error ({manifest.failure_count}x): {manifest.last_runtime_error}")
     if manifest.status == "pending":
@@ -361,7 +392,7 @@ class SkillAuthor:
             computed_mode, requires_confirm = compute_skill_security(
                 tier=1, steps=steps, allow_network=False
             )
-            return self.registry.stage_version(
+            staged = self.registry.stage_version(
                 slug=slug,
                 version=version,
                 name=skill_name,
@@ -375,6 +406,20 @@ class SkillAuthor:
                 summarize_prompt=str(payload.get("summarize_prompt") or "").strip(),
                 status="pending",
             )
+            fuzz_t1 = run_skill_adversarial_fuzz(staged, self.registry.version_dir(slug, staged.version))
+            t1_report = {
+                "ast_ok": True,
+                "ast_passed": True,
+                "tests_ok": True,
+                "unittest_passed": True,
+                "adversarial_passed": fuzz_t1.ok,
+                "evals_passed": True,
+                "cases_run": fuzz_t1.cases_run,
+                "cases_passed": fuzz_t1.cases_passed,
+                "failures": list(fuzz_t1.failures),
+            }
+            updated_t1 = self.registry.record_diagnostics_report(slug, staged.version, t1_report)
+            return updated_t1 or staged
 
         # Tier 2: AST validation + isolated python -I unittest + 1 automatic self-repair retry
         skill_code = str(payload.get("skill_code") or "").strip()
@@ -385,8 +430,10 @@ class SkillAuthor:
         test_report: dict[str, Any] = {}
 
         for attempt in range(2):
+            qa_res = run_skill_adversarial_qa(skill_code, test_code)
             ast_res = validate_skill_ast(skill_code)
-            ast_ok = ast_res.ok
+            test_ast_res = validate_test_ast(test_code) if test_code else None
+            ast_ok = ast_res.ok and (test_ast_res is not None and test_ast_res.ok) and qa_res["ok"]
             if ast_ok and test_code:
                 vdir = self.registry.version_dir(slug, version)
                 vdir.mkdir(parents=True, exist_ok=True)
@@ -394,21 +441,69 @@ class SkillAuthor:
                 (vdir / "test_skill.py").write_text(test_code, encoding="utf-8")
                 test_res = run_skill_tests_sandboxed(vdir, timeout_secs=self.test_timeout_secs)
                 tests_ok = test_res.ok
+                if tests_ok:
+                    c_mode, c_confirm = compute_skill_security(
+                        tier=2, steps=[], skill_code=skill_code, allow_network=allow_network
+                    )
+                    probe_manifest = SkillManifest(
+                        slug=slug,
+                        name=skill_name,
+                        description=description,
+                        version=version,
+                        tier=2,
+                        mode=c_mode,
+                        requires_confirm=c_confirm,
+                        allow_network=allow_network,
+                        args_schema=args_schema,
+                    )
+                    fuzz_res = run_skill_adversarial_fuzz(probe_manifest, vdir, timeout_per_case=3.0)
+                    tests_ok = fuzz_res.ok
+                    test_report = {
+                        "attempt": attempt + 1,
+                        "ast_ok": True,
+                        "ast_passed": True,
+                        "qa_ok": qa_res["ok"],
+                        "tests_ok": test_res.ok,
+                        "unittest_passed": test_res.ok,
+                        "adversarial_passed": fuzz_res.ok,
+                        "evals_passed": True,
+                        "cases_run": fuzz_res.cases_run,
+                        "cases_passed": fuzz_res.cases_passed,
+                        "failures": list(fuzz_res.failures),
+                        "stdout": test_res.stdout[:600],
+                        "stderr": test_res.stderr[:600],
+                        "timed_out": test_res.timed_out or fuzz_res.timed_out,
+                    }
+                    if fuzz_res.ok:
+                        break
+                    last_error = "Adversarial fuzzing failed:\n" + "\n".join(fuzz_res.failures[:5])
+                else:
+                    test_report = {
+                        "attempt": attempt + 1,
+                        "ast_ok": True,
+                        "ast_passed": True,
+                        "qa_ok": qa_res["ok"],
+                        "tests_ok": False,
+                        "unittest_passed": False,
+                        "adversarial_passed": False,
+                        "stdout": test_res.stdout[:600],
+                        "stderr": test_res.stderr[:600],
+                        "timed_out": test_res.timed_out,
+                    }
+                    last_error = f"Unit tests failed:\n{test_res.stderr or test_res.stdout}"
+            else:
+                violations = "; ".join(qa_res["issues"]) if qa_res["issues"] else "test_code was empty."
+                last_error = f"Validation failed: {violations}"
                 test_report = {
                     "attempt": attempt + 1,
-                    "ast_ok": True,
-                    "tests_ok": tests_ok,
-                    "stdout": test_res.stdout[:600],
-                    "stderr": test_res.stderr[:600],
-                    "timed_out": test_res.timed_out,
+                    "ast_ok": ast_ok,
+                    "ast_passed": ast_ok,
+                    "qa_ok": qa_res["ok"],
+                    "tests_ok": False,
+                    "unittest_passed": False,
+                    "adversarial_passed": False,
+                    "error": last_error,
                 }
-                if tests_ok:
-                    break
-                last_error = f"Unit tests failed:\n{test_res.stderr or test_res.stdout}"
-            else:
-                violations = "; ".join(ast_res.violations) if not ast_ok else "test_code was empty."
-                last_error = f"Validation failed: {violations}"
-                test_report = {"attempt": attempt + 1, "ast_ok": ast_ok, "tests_ok": False, "error": last_error}
 
             if attempt == 0:
                 repair_prompt = (

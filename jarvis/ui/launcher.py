@@ -22,6 +22,7 @@ import webbrowser
 from dotenv import load_dotenv
 
 from jarvis.core.memory import JarvisMemory
+from jarvis.core.skill_diagnostics import diagnose_skills, format_targeted_skill_audit
 from jarvis.core.skill_registry import SkillRegistry
 from jarvis.core.task_orchestrator import (
     TaskOrchestrator,
@@ -389,6 +390,10 @@ class JarvisProcessManager:
                     proc.wait(timeout=3.0)
                 except Exception:
                     proc.kill()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
             except Exception as exc:
                 self._log("launcher", f"Error stopping {slot.name}: {exc}")
         slot.last_exit_code = proc.poll()
@@ -593,6 +598,33 @@ class JarvisProcessManager:
             "pending": [s.to_dict() for s in listing["pending"]],
         }
 
+    def diagnose_skill(self, slug: str) -> dict[str, Any]:
+        """Run pre-approval adversarial diagnostics & fuzzing on a skill from the Control UI."""
+        cleaned = str(slug or "").strip()
+        if not cleaned:
+            return {"ok": False, "message": "Please provide a skill name to diagnose.", "audit": None, "skill": None}
+        reg = self._skill_registry()
+        audit = diagnose_skills(
+            registry=reg,
+            trace_path=self.logs_dir / "trace.jsonl",
+            project_root=self.project_root,
+            target_slug=cleaned,
+        )
+        if audit.get("mode") != "targeted":
+            msg = f"Skill '{cleaned}' was not found."
+            self._log("skills", msg)
+            return {"ok": False, "message": msg, "audit": audit, "skill": None}
+        ok = bool(audit.get("adversarial_passed"))
+        msg = format_targeted_skill_audit(audit)
+        self._log("skills", msg.splitlines()[0] if msg else f"Diagnosed skill '{cleaned}'.")
+        updated = reg.get_latest(cleaned)
+        return {
+            "ok": ok,
+            "message": msg,
+            "audit": audit,
+            "skill": updated.to_dict() if updated else None,
+        }
+
     def approve_skill(self, slug: str, *, version: int | None = None) -> dict[str, Any]:
         """Atomically approve a pending learned skill from the Control UI."""
         reg = self._skill_registry()
@@ -651,7 +683,12 @@ class JarvisProcessManager:
                     approval_token=approval_token,
                 )
             finally:
-                client_tools.stop()
+                try:
+                    client_tools.stop()
+                finally:
+                    pool = getattr(client_tools, "thread_pool", None)
+                    if pool is not None:
+                        pool.shutdown(wait=False)
         self._log("plans", msg)
         return {"ok": ok, "message": msg, "plan": updated}
 
@@ -791,6 +828,7 @@ def create_launcher_server(
                 "/api/action",
                 "/api/plans/approve",
                 "/api/plans/reject",
+                "/api/skills/diagnose",
                 "/api/skills/approve",
                 "/api/skills/reject",
             ):
@@ -831,6 +869,13 @@ def create_launcher_server(
                 reason = str(body.get("reason") or "Rejected from Control UI").strip()
                 result = manager.reject_task_plan(pid, reason=reason)
                 code = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(result, status=code)
+                return
+
+            if path == "/api/skills/diagnose":
+                slug = str(body.get("name") or body.get("slug") or "").strip()
+                result = manager.diagnose_skill(slug)
+                code = HTTPStatus.OK if result.get("audit") and result["audit"].get("mode") == "targeted" else HTTPStatus.BAD_REQUEST
                 self._send_json(result, status=code)
                 return
 

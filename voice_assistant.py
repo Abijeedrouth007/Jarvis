@@ -31,6 +31,7 @@ from websockets.sync.client import connect as ws_sync_connect
 from jarvis.core.audio_cues import play_listening_chime, play_standby_chime
 from jarvis.core.fast_path import route_fast_path
 from jarvis.core.memory import JarvisMemory
+from jarvis.core.skill_diagnostics import inspect_recent_trace_errors
 from jarvis.core.skill_registry import SkillRegistry
 from jarvis.core.tools import VALID_MODES, create_client_tools
 from jarvis.core.trace import TraceLogger, is_dry_run_enabled
@@ -70,69 +71,170 @@ class SoundDeviceAudioInterface(AudioInterface):
             self._stop()
 
     def _start(self, input_callback: Callable[[bytes], None]) -> None:
-        self.output_queue: queue.Queue[bytes] = queue.Queue()
+        self.input_queue: queue.Queue[bytes] = queue.Queue(maxsize=64)
+        self.output_queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
         self.should_stop = threading.Event()
+        self._flush_gen = 0
+        self._input_callback = input_callback
+        self.input_thread = threading.Thread(target=self._input_thread, daemon=True)
         self.output_thread = threading.Thread(target=self._output_thread, daemon=True)
         should_stop = self.should_stop
+        in_q = self.input_queue
 
         def in_callback(indata, frames, time_info, status):
             if not should_stop.is_set():
-                input_callback(bytes(indata))
+                chunk = bytes(indata)
+                try:
+                    in_q.put_nowait(chunk)
+                except queue.Full:
+                    try:
+                        in_q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        in_q.put_nowait(chunk)
+                    except queue.Full:
+                        pass
 
-        self.in_stream = self.sd.RawInputStream(
-            samplerate=16000,
-            blocksize=self.INPUT_FRAMES_PER_BUFFER,
-            channels=1,
-            dtype="int16",
-            callback=in_callback,
-        )
-        self.out_stream = self.sd.RawOutputStream(
-            samplerate=16000,
-            blocksize=self.OUTPUT_FRAMES_PER_BUFFER,
-            channels=1,
-            dtype="int16",
-        )
-        self.in_stream.start()
-        self.out_stream.start()
-        self.output_thread.start()
-        self._running = True
+        def _resolve_device(env_name: str, kind: str) -> Any:
+            raw = str(os.getenv(env_name, "") or "").strip()
+            if not raw:
+                return None
+            if raw.isdigit():
+                return int(raw)
+            low = raw.lower()
+            try:
+                for idx, dev in enumerate(self.sd.query_devices()):
+                    ch_key = "max_input_channels" if kind == "input" else "max_output_channels"
+                    if int(dev.get(ch_key, 0)) > 0 and low in str(dev.get("name", "")).lower():
+                        return idx
+            except Exception:
+                return None
+            return None
+
+        in_dev = _resolve_device("JARVIS_AUDIO_INPUT_DEVICE", "input")
+        out_dev = _resolve_device("JARVIS_AUDIO_OUTPUT_DEVICE", "output")
+        try:
+            in_info = self.sd.query_devices(in_dev if in_dev is not None else self.sd.default.device[0])
+            out_info = self.sd.query_devices(out_dev if out_dev is not None else self.sd.default.device[1])
+            print(
+                f"[Audio] Input: {in_info.get('name', 'default')} | "
+                f"Output: {out_info.get('name', 'default')}"
+            )
+        except Exception:
+            pass
+
+        try:
+            self.in_stream = self.sd.RawInputStream(
+                samplerate=16000,
+                blocksize=self.INPUT_FRAMES_PER_BUFFER,
+                channels=1,
+                dtype="int16",
+                device=in_dev,
+                callback=in_callback,
+            )
+            self.out_stream = self.sd.RawOutputStream(
+                samplerate=16000,
+                blocksize=self.OUTPUT_FRAMES_PER_BUFFER,
+                channels=1,
+                dtype="int16",
+                device=out_dev,
+            )
+            self.in_stream.start()
+            self.out_stream.start()
+            self.input_thread.start()
+            self.output_thread.start()
+            self._running = True
+        except Exception:
+            self._stop()
+            raise
 
     def _stop(self) -> None:
-        if not self._running:
-            return
         self._running = False
-        self.should_stop.set()
-        if self.output_thread is not None:
-            self.output_thread.join(timeout=2)
+        if hasattr(self, "should_stop"):
+            self.should_stop.set()
+        in_t = getattr(self, "input_thread", None)
+        if in_t is not None and in_t.is_alive():
+            in_t.join(timeout=2)
+        self.input_thread = None
+        out_t = getattr(self, "output_thread", None)
+        if out_t is not None and out_t.is_alive():
+            out_t.join(timeout=2)
+        self.output_thread = None
         if self.in_stream is not None:
-            self.in_stream.stop()
-            self.in_stream.close()
+            try:
+                self.in_stream.stop()
+            except Exception:
+                pass
+            try:
+                self.in_stream.close()
+            except Exception:
+                pass
+            self.in_stream = None
         if self.out_stream is not None:
-            self.out_stream.stop()
-            self.out_stream.close()
+            try:
+                self.out_stream.stop()
+            except Exception:
+                pass
+            try:
+                self.out_stream.close()
+            except Exception:
+                pass
+            self.out_stream = None
 
     def output(self, audio: bytes) -> None:
-        self.output_queue.put(audio)
+        if not audio:
+            return
+        try:
+            self.output_queue.put_nowait(audio)
+        except queue.Full:
+            try:
+                self.output_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.output_queue.put_nowait(audio)
+            except queue.Full:
+                pass
 
     def interrupt(self) -> None:
+        self._flush_gen = getattr(self, "_flush_gen", 0) + 1
         try:
             while True:
                 self.output_queue.get(block=False)
         except queue.Empty:
             pass
 
+    def _input_thread(self) -> None:
+        while not self.should_stop.is_set():
+            try:
+                chunk = self.input_queue.get(timeout=0.2)
+                if not self.should_stop.is_set() and self._input_callback is not None:
+                    self._input_callback(chunk)
+            except queue.Empty:
+                continue
+            except Exception:
+                if self.should_stop.is_set():
+                    break
+
     def _output_thread(self) -> None:
+        slice_bytes = self.OUTPUT_FRAMES_PER_BUFFER * 2
         while not self.should_stop.is_set():
             try:
                 audio = self.output_queue.get(timeout=0.25)
-                if self.out_stream is not None:
-                    self.out_stream.write(audio)
+                gen = getattr(self, "_flush_gen", 0)
+                usable = len(audio) - (len(audio) % 2)
+                if usable <= 0 or self.out_stream is None:
+                    continue
+                for offset in range(0, usable, slice_bytes):
+                    if self.should_stop.is_set() or getattr(self, "_flush_gen", 0) != gen:
+                        break
+                    self.out_stream.write(audio[offset : min(offset + slice_bytes, usable)])
             except queue.Empty:
                 pass
             except Exception:
                 if self.should_stop.is_set():
                     break
-                raise
 
 
 def get_audio_interface() -> AudioInterface:
@@ -228,13 +330,16 @@ def build_conversation_config(
             "tell them briefly to use PC mode. "
             "Whenever the user asks to schedule an event or send a reminder to their phone, use `manage_calendar(action='add', ...)` "
             "so Google Calendar sends a real push notification to their phone. "
+            "Whenever the user asks 'What's the schedule and what do we have today?', 'Morning briefing', or 'Read my Gemini daily report', "
+            "call `manage_tasks(action='briefing', include_gemini_report=true)` directly to fuse Calendar, Tasks, and linked Gemini reports. "
             "Before deleting any calendar event, call `manage_calendar(action='delete', ..., confirm=false)` first, "
             "ask the user to confirm, and only call it with `confirm=true` after they explicitly agree. "
             "Use `trigger_n8n_automation` for WhatsApp (`send_whatsapp`), Gmail (`draft_gmail`, `send_gmail`, `search_gmail`), "
             "Notion (`search_notion`, `save_notion_page`), Google Drive (`search_drive`), or future n8n automations; always call with "
             "`confirm=false` first before sending WhatsApp or Gmail messages and only pass `confirm=true` after explicit confirmation. "
             "CRITICAL RULE: Never claim you added, completed, rescheduled, or deleted any task, note, preference, "
-            "or calendar event unless you actually invoked the corresponding client tool and received a success result in this turn. "
+            "or calendar event unless you actually invoked the corresponding client tool and its returned result explicitly confirmed success in this turn. "
+            "If a tool returns 'Verification failed', 'No pending task matched', 'Aborted', 'Blocked', or an error, report that exact failure honestly—never claim it succeeded. "
             "Never save live weather or live web search results into permanent memory unless the user explicitly asks. "
             f"{skills_instruction}"
             f"{stark_voice_style_daily}"
@@ -263,8 +368,13 @@ def build_conversation_config(
             "and ask 'What's next?' so the user can chain the next step hands-free (never ask follow-ups after `lock_screen`). "
             "Before locking the PC (`lock_screen`) or setting volume above 80%, call `pc_control` with "
             "`confirm=false` first, ask the user to confirm, and only pass `confirm=true` after they explicitly agree. "
+            "For cloud, Google-ecosystem, scheduled/recurring, or multi-step web chores, route to "
+            "`handoff_gemini_task` (Stage & Release into Consumer Gemini Task Mode)—always call with `confirm=false` "
+            "first to preview the brief, and only pass `confirm=true` after explicit user confirmation; "
+            "keep local OS/code/file tasks in Jarvis. "
             "CRITICAL RULE: Never claim you opened an app/folder/website, clicked or moved the cursor, changed volume/media, "
-            "saved a shortcut, or locked the PC unless you actually invoked the corresponding client tool and received a success result in this turn. "
+            "saved a shortcut or screenshot, updated a preference, or stopped/locked the PC unless you actually invoked the corresponding client tool "
+            "and its returned result explicitly confirmed success in this turn. If a tool fails, aborts, or reports 'Verification failed', report that exact failure honestly. "
             f"{skills_instruction}"
             f"{stark_voice_style_pc}"
         )
@@ -292,6 +402,8 @@ def build_conversation_config(
             "chain the next step hands-free (never ask follow-ups after `lock_screen`). "
             "Whenever the user asks to schedule an event or send a reminder to their phone, use `manage_calendar(action='add', ...)` "
             "so Google Calendar sends a real push notification to their phone. "
+            "Whenever the user asks 'What's the schedule and what do we have today?', 'Morning briefing', or 'Read my Gemini daily report', "
+            "call `manage_tasks(action='briefing', include_gemini_report=true)` directly to fuse Calendar, Tasks, and linked Gemini reports. "
             "Before deleting any calendar event, call `manage_calendar(action='delete', ..., confirm=false)` first, "
             "ask the user to confirm, and only call it with `confirm=true` after they explicitly agree. "
             "Similarly, before locking the PC (`lock_screen`) or setting volume above 80%, call `pc_control` with "
@@ -302,21 +414,75 @@ def build_conversation_config(
             "Use `trigger_n8n_automation` for WhatsApp (`send_whatsapp`), Gmail (`draft_gmail`, `send_gmail`, `search_gmail`), "
             "Notion (`search_notion`, `save_notion_page`), Google Drive (`search_drive`), or future n8n automations; always call with "
             "`confirm=false` first before sending WhatsApp or Gmail messages and only pass `confirm=true` after explicit confirmation. "
-            "CRITICAL RULE: Never claim you added, completed, rescheduled, deleted, opened, or changed any task, "
-            "note, preference, calendar event, or PC setting unless you actually invoked the corresponding client tool "
-            "and received a success result in this turn. "
+            "For cloud, Google-ecosystem, scheduled/recurring, or multi-step web chores, route to `handoff_gemini_task` "
+            "(Stage & Release into Consumer Gemini Task Mode)—always call with `confirm=false` first to preview the brief, "
+            "and only pass `confirm=true` after explicit user confirmation; keep local OS/code/file tasks in Jarvis. "
+            "CRITICAL RULE: Never claim you added, completed, rescheduled, deleted, opened, saved, or changed any task, "
+            "note, preference, calendar event, screenshot, or PC setting unless you actually invoked the corresponding client tool "
+            "and its returned result explicitly confirmed success in this turn. If a tool returns 'Verification failed', 'No pending task matched', "
+            "'Aborted', 'Blocked', or an error, report that exact failure honestly—never claim it succeeded. "
             f"{skills_instruction}"
             "Never save live weather or live web search results into permanent memory unless the user explicitly asks. "
             f"{stark_voice_style_pc}"
         )
 
-    # Note: first_message override is disabled on this agent, so Jarvis uses its dashboard greeting.
-    conversation_override = {
-        "agent": {
-            "prompt": {
-                "prompt": prompt,
-            },
+    # Auto-inject compact, mode-isolated lessons from recent trace errors so Jarvis learns on startup
+    recent_lessons = ""
+    try:
+        pc_only = {"open_target", "open_app", "open_folder", "open_website", "pc_control", "read_clipboard", "ask_screen", "screen_cursor", "handoff_gemini_task"}
+        daily_only = {"manage_notes", "manage_tasks", "manage_calendar", "save_note", "get_notes", "delete_note", "add_task", "complete_task", "get_schedule", "get_weather", "web_search", "trigger_n8n_automation"}
+        recent_errs = inspect_recent_trace_errors(TRACE_PATH, limit=6)
+        if recent_errs:
+            seen_tools: list[str] = []
+            for err in recent_errs:
+                who = str(err.get("tool") or err.get("event") or "tool")
+                if normalized_mode == "daily" and who in pc_only:
+                    continue
+                if normalized_mode == "pc" and who in daily_only:
+                    continue
+                summary = str(err.get("summary") or "").strip().replace("\n", " ")[:90]
+                item = f"{who}: {summary}"
+                if item not in seen_tools:
+                    seen_tools.append(item)
+            if seen_tools:
+                recent_lessons = (
+                    "Recent runtime errors to avoid repeating blindly: "
+                    + "; ".join(seen_tools[:3])
+                    + ". "
+                )
+    except Exception:
+        recent_lessons = ""
+
+    prompt += (
+        " You are a live voice assistant speaking out loud via audio TTS—never claim you are text-only. "
+        + recent_lessons
+    )
+
+    # Note: first_message override is disabled on this agent by default unless ELEVENLABS_OVERRIDE_FIRST_MESSAGE=true.
+    skip_intro = str(memory.get_preference("skip_intro_greeting", "") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if skip_intro:
+        prompt += " Never introduce yourself with 'Hi, I'm Jarvis'; respond directly."
+
+    agent_override: dict[str, Any] = {
+        "prompt": {
+            "prompt": prompt,
         },
+    }
+    if skip_intro and str(os.getenv("ELEVENLABS_OVERRIDE_FIRST_MESSAGE", "false")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        agent_override["first_message"] = "Ready."
+
+    conversation_override = {
+        "agent": agent_override,
     }
 
     return ConversationInitiationData(
@@ -793,7 +959,11 @@ def parse_text_command(raw: str) -> tuple[str, dict[str, object]] | None:
 
     if cmd == "time":
         return "get_current_time", {}
+    if cmd == "brief":
+        return "manage_tasks", {"action": "briefing", "include_gemini_report": True}
     if cmd == "schedule":
+        if arg.strip().lower() == "today":
+            return "manage_tasks", {"action": "briefing", "include_gemini_report": True}
         return "get_schedule", {}
     if cmd == "notes":
         return "get_notes", {"query": arg}
@@ -839,7 +1009,15 @@ def parse_text_command(raw: str) -> tuple[str, dict[str, object]] | None:
         if sub in {"inspect", "preview", "status"}:
             return "manage_skills", {"action": "inspect", "name": rest}
         if sub in {"approve", "activate"}:
-            return "manage_skills", {"action": "approve", "name": rest, "confirm": True}
+            force_flag = False
+            cleaned_rest = rest
+            if cleaned_rest.lower().endswith(" --force"):
+                force_flag = True
+                cleaned_rest = cleaned_rest[: -len(" --force")].strip()
+            params_approve: dict[str, object] = {"action": "approve", "name": cleaned_rest, "confirm": True}
+            if force_flag:
+                params_approve["force"] = True
+            return "manage_skills", params_approve
         if sub in {"reject", "discard"}:
             return "manage_skills", {"action": "reject", "name": rest}
         if sub in {"rollback", "revert"}:
@@ -992,6 +1170,29 @@ def parse_text_command(raw: str) -> tuple[str, dict[str, object]] | None:
                 raise ValueError("n8n payload must be a JSON object.")
             params.update(extra)
         return "trigger_n8n_automation", params
+    if cmd == "gtasks":
+        return "handoff_gemini_task", {"action": "list"}
+    if cmd == "gtask":
+        if not arg:
+            raise ValueError("Usage: gtask [confirm] <goal> | gtask link <id> <report_target>")
+        gt_parts = arg.split(maxsplit=1)
+        sub = gt_parts[0].lower()
+        if sub == "link":
+            if len(gt_parts) < 2 or not gt_parts[1].strip():
+                raise ValueError("Usage: gtask link <id> <report_target>")
+            link_parts = gt_parts[1].strip().split(maxsplit=1)
+            if len(link_parts) < 2 or not link_parts[0].isdigit() or not link_parts[1].strip():
+                raise ValueError("Usage: gtask link <id> <report_target>")
+            return "handoff_gemini_task", {
+                "action": "link_report",
+                "handoff_id": int(link_parts[0]),
+                "report_target": link_parts[1].strip(),
+            }
+        if sub == "confirm":
+            if len(gt_parts) < 2 or not gt_parts[1].strip():
+                raise ValueError("Usage: gtask confirm <goal>")
+            return "handoff_gemini_task", {"goal": gt_parts[1].strip(), "confirm": True}
+        return "handoff_gemini_task", {"goal": arg, "confirm": False}
 
     return route_fast_path(line)
 
@@ -1010,24 +1211,25 @@ def run_text_dev_mode(
             "pc status | volume <0-100> [confirm] | mute | unmute | media <play|pause|next|prev> | "
             "coding | lock [confirm] | clip | debugclip [q] | screen [q] | "
             "cursor <target> | dblclick <target> | rclick <target> | hover <target> | scroll <up|down> | "
-            "call <tool> <json> | tools | exit"
+            "gtask [confirm] <goal> | gtask link <id> <target> | gtasks | call <tool> <json> | tools | exit"
         )
     elif mode == "daily":
         print(
-            "Commands (daily): time | schedule | notes [q] | note <text> | delnote <q> | task <title> | "
+            "Commands (daily): time | brief | schedule [today] | notes [q] | note <text> | delnote <q> | task <title> | "
             "done <title> | pref <k> <v> | weather [city] | search <query> | cal [days] | "
             "remind <title> | <time> | reschedule <title> | <time> | delcal <title> [confirm] | "
             "call <tool> <json> | tools | exit"
         )
     else:
         print(
-            "Commands: time | schedule | notes [q] | note <text> | delnote <q> | task <title> | "
+            "Commands: time | brief | schedule [today] | notes [q] | note <text> | delnote <q> | task <title> | "
             "done <title> | pref <k> <v> | weather [city] | search <query> | cal [days] | "
             "remind <title> | <time> | reschedule <title> | <time> | delcal <title> [confirm] | "
             "app <name> | folder <name> | site <name> | pc status | volume <0-100> [confirm] | "
             "mute | unmute | media <play|pause|next|prev> | coding | lock [confirm] | "
             "clip | debugclip [q] | screen [q] | cursor <target> | dblclick <target> | "
-            "rclick <target> | hover <target> | scroll <up|down> | call <tool> <json> | tools | exit"
+            "rclick <target> | hover <target> | scroll <up|down> | gtask [confirm] <goal> | gtasks | "
+            "call <tool> <json> | tools | exit"
         )
     while True:
         try:
@@ -1131,6 +1333,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_EL_WS_PATCHED = False
+
+
+def _install_elevenlabs_ws_keepalive_defaults() -> None:
+    """Harden ElevenLabs SDK sync websocket keepalive/close timeouts against transient network jitter."""
+    global _EL_WS_PATCHED
+    if _EL_WS_PATCHED:
+        return
+    try:
+        from elevenlabs.conversational_ai import conversation as _el_conv
+
+        orig_connect = getattr(_el_conv, "connect", None)
+        if orig_connect is None or getattr(orig_connect, "_jarvis_keepalive_wrapped", False):
+            _EL_WS_PATCHED = True
+            return
+
+        def _hardened_connect(*args: Any, **kwargs: Any) -> Any:
+            raw_interval = str(os.getenv("ELEVENLABS_WS_PING_INTERVAL", "30") or "30").strip().lower()
+            if "ping_interval" not in kwargs:
+                if raw_interval in {"none", "off", "0", "false"}:
+                    kwargs["ping_interval"] = None
+                else:
+                    try:
+                        kwargs["ping_interval"] = max(10.0, float(raw_interval))
+                    except ValueError:
+                        kwargs["ping_interval"] = 30.0
+            kwargs.setdefault("ping_timeout", 60.0)
+            kwargs.setdefault("close_timeout", 5.0)
+            kwargs.setdefault("open_timeout", 20.0)
+            return orig_connect(*args, **kwargs)
+
+        setattr(_hardened_connect, "_jarvis_keepalive_wrapped", True)
+        _el_conv.connect = _hardened_connect  # type: ignore[assignment]
+        _EL_WS_PATCHED = True
+    except Exception:
+        return
+
+
 def _run_elevenlabs_voice_session(
     *,
     memory: JarvisMemory,
@@ -1178,15 +1418,28 @@ def _run_elevenlabs_voice_session(
         trace_logger.log_transcript("agent_interrupted", corrected)
         print(f"Agent interrupted, truncated response: {corrected}")
 
+    consecutive_silence_dots = [0]
+
     def print_user_transcript(transcript: str) -> None:
-        if watchdog is not None:
-            watchdog.touch()
+        cleaned_t = str(transcript or "").strip()
+        is_phantom_silence = cleaned_t in {"...", ".", "..", ""}
+        if not is_phantom_silence:
+            consecutive_silence_dots[0] = 0
+            if watchdog is not None:
+                watchdog.touch()
+        else:
+            consecutive_silence_dots[0] += 1
         trace_logger.log_transcript("user", transcript)
         print(f"User: {transcript}")
-        if stop_event is not None and matches_sleep_phrase(transcript):
+        if matches_sleep_phrase(transcript):
             trace_logger.log("wake_sleep", reason="sleep_phrase", transcript=transcript)
-            print("[Standby] Sleep phrase detected. Returning to standby...")
+            print("[Standby] Sleep/stop phrase detected. Ending voice session...")
             _trigger_session_end("sleep-phrase")
+            return
+        if consecutive_silence_dots[0] >= 3:
+            trace_logger.log("wake_sleep", reason="silence_loop", count=consecutive_silence_dots[0])
+            print("[Standby] Repeated silence loop ('...') detected. Ending voice session cleanly...")
+            _trigger_session_end("silence-loop")
 
     def on_disconnect(details: DisconnectionDetails) -> None:
         trace_logger.log(
@@ -1216,6 +1469,7 @@ def _run_elevenlabs_voice_session(
         )
     else:
         client = ElevenLabs(base_url=base_url) if base_url is not None else ElevenLabs()
+    _install_elevenlabs_ws_keepalive_defaults()
     config = build_conversation_config(memory, mode=mode)
 
     conversation = Conversation(
@@ -1232,13 +1486,16 @@ def _run_elevenlabs_voice_session(
     )
     conversation_holder.append(conversation)
 
+    session_done = threading.Event()
     if stop_event is not None:
         def _watch_external_stop() -> None:
-            stop_event.wait()
-            try:
-                conversation.end_session()
-            except Exception:
-                pass
+            while not session_done.is_set():
+                if stop_event.wait(timeout=0.25):
+                    try:
+                        conversation.end_session()
+                    except Exception:
+                        pass
+                    return
 
         threading.Thread(target=_watch_external_stop, name="jarvis-stop-bridge", daemon=True).start()
 
@@ -1247,22 +1504,25 @@ def _run_elevenlabs_voice_session(
         "Speak into your microphone (Press Ctrl+C to exit)."
     )
     try:
-        if play_chime and play_listening_chime(dry_run=dry_run, text_mode=False):
-            time.sleep(0.18)
-        conversation.start_session()
-    except ApiError as exc:
-        print(f"ElevenLabs API error (HTTP {exc.status_code}): {format_api_error(exc)}")
-        return 1
-    except Exception as exc:
-        print(f"Failed to start voice session: {exc}")
-        return 1
+        try:
+            if play_chime and play_listening_chime(dry_run=dry_run, text_mode=False):
+                time.sleep(0.18)
+            conversation.start_session()
+        except ApiError as exc:
+            print(f"ElevenLabs API error (HTTP {exc.status_code}): {format_api_error(exc)}")
+            return 1
+        except Exception as exc:
+            print(f"Failed to start voice session: {exc}")
+            return 1
 
-    try:
-        conversation.wait_for_session_end()
-    except KeyboardInterrupt:
-        print("\nEnding session...")
-        conversation.end_session()
-        raise
+        try:
+            conversation.wait_for_session_end()
+        except KeyboardInterrupt:
+            print("\nEnding session...")
+            conversation.end_session()
+            raise
+    finally:
+        session_done.set()
 
     return 1 if disconnect_error else 0
 

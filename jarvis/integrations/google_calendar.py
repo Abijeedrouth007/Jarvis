@@ -39,19 +39,32 @@ def parse_event_datetime(text: str, now: datetime | None = None) -> datetime:
         base = base.replace(tzinfo=_local_tz())
 
     lower = raw.lower()
+    lower_no_punct = re.sub(r"[.!?,;]+$", "", lower).strip()
 
-    # Relative offsets: "in 15 minutes", "in 2 hours"
-    rel_match = re.match(r"^in\s+(\d+)\s*(minute|minutes|min|mins|hour|hours|hr|hrs)$", lower)
+    # Relative offsets: "in 15 minutes", "in 2 hours", "in an hour", "in 2 days"
+    rel_match = re.match(
+        r"^in\s+(\d+|a|an)\s*(minute|minutes|min|mins|hour|hours|hr|hrs|day|days)$",
+        lower_no_punct,
+    )
     if rel_match:
-        amount = int(rel_match.group(1))
+        raw_amt = rel_match.group(1)
+        amount = 1 if raw_amt in {"a", "an"} else int(raw_amt)
         unit = rel_match.group(2)
-        delta = timedelta(minutes=amount) if unit.startswith("min") else timedelta(hours=amount)
+        if unit.startswith("min"):
+            delta = timedelta(minutes=amount)
+        elif unit.startswith("day"):
+            delta = timedelta(days=amount)
+        else:
+            delta = timedelta(hours=amount)
         return (base + delta).replace(second=0, microsecond=0)
 
-    # Handle "today" / "tomorrow" prefixes cleanly
+    # Handle "day after tomorrow" / "today" / "tomorrow" prefixes cleanly
     day_offset = 0
     cleaned = raw
-    if re.search(r"\btomorrow\b", lower):
+    if re.search(r"\bday\s+after\s+tomorrow\b", lower):
+        day_offset = 2
+        cleaned = re.sub(r"\bday\s+after\s+tomorrow\b", "", cleaned, flags=re.IGNORECASE).strip()
+    elif re.search(r"\btomorrow\b", lower):
         day_offset = 1
         cleaned = re.sub(r"\btomorrow\b", "", cleaned, flags=re.IGNORECASE).strip()
     elif re.search(r"\btoday\b", lower):
@@ -59,19 +72,26 @@ def parse_event_datetime(text: str, now: datetime | None = None) -> datetime:
         cleaned = re.sub(r"\btoday\b", "", cleaned, flags=re.IGNORECASE).strip()
 
     cleaned = re.sub(r"^\s*at\s+", "", cleaned, flags=re.IGNORECASE).strip()
-    default_dt = (base + timedelta(days=day_offset)).replace(second=0, microsecond=0)
-
     if not cleaned:
-        return default_dt
+        return (base + timedelta(days=day_offset)).replace(second=0, microsecond=0)
+
+    default_dt = (base + timedelta(days=day_offset)).replace(minute=0, second=0, microsecond=0)
 
     parsed = date_parser.parse(cleaned, default=default_dt, fuzzy=True)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=base.tzinfo)
 
-    # If user gave only a time like "5:00 PM" without "today"/"tomorrow" and it already passed,
-    # keep today if explicitly requested, otherwise bump to tomorrow if >5 min in the past.
+    # If user gave only a time like "5:00 PM" without an explicit date and it already passed,
+    # bump to tomorrow if >5 min in the past.
     has_explicit_date = bool(
-        re.search(r"\d{4}-\d{2}-\d{2}|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|mon|tue|wed|thu|fri|sat|sun|today|tomorrow)\b", lower)
+        re.search(
+            r"\d{4}-\d{2}-\d{2}|\b\d{1,2}/\d{1,2}\b|"
+            r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+            r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
+            r"mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|"
+            r"sat(?:urday)?|sun(?:day)?|today|tomorrow)\b",
+            lower,
+        )
     )
     if not has_explicit_date and parsed < base - timedelta(minutes=5):
         parsed = parsed + timedelta(days=1)

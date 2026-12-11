@@ -438,6 +438,16 @@
 
     <section class="card">
       <div class="card-title">
+        <span>Learned Skills</span>
+        <span id="skillCount"></span>
+      </div>
+      <div id="skillList" class="plan-list">
+        <div style="font-size:0.82rem; color:var(--muted);">No learned skills yet.</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">
         <span>Activity Log</span>
         <button class="inline-btn danger" style="padding:4px 10px; font-size:0.74rem;" onclick="sendAction('stop_all')">
           Stop All
@@ -698,12 +708,114 @@
       } catch (_) {}
     }
 
+    async function actOnSkill(endpoint, slug, version) {
+      try {
+        if (endpoint === "/api/skills/diagnose") {
+          showToast(`Diagnosing & fuzzing '${slug}'...`, false);
+        }
+        const payload = { name: String(slug) };
+        if (version !== undefined && version !== null) payload.version = version;
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Jarvis-Token": TOKEN,
+          },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        showToast(data.message || (res.ok ? "Done." : "Skill action failed."), !data.ok);
+        refreshSkills();
+        refreshLogs();
+      } catch (err) {
+        showToast("Could not reach Jarvis launcher.", true);
+      }
+    }
+
+    async function refreshSkills() {
+      try {
+        const res = await fetch("/api/skills", { headers: { "X-Jarvis-Token": TOKEN } });
+        if (!res.ok) return;
+        const data = await res.json();
+        const skills = data.skills || {};
+        const pending = skills.pending || [];
+        const active = skills.active || [];
+        document.getElementById("skillCount").textContent = pending.length
+          ? `${pending.length} pending`
+          : (active.length ? `${active.length} active` : "");
+        const box = document.getElementById("skillList");
+        box.innerHTML = "";
+        const combined = [...pending, ...active];
+        if (!combined.length) {
+          const empty = document.createElement("div");
+          empty.style.cssText = "font-size:0.82rem; color:var(--muted);";
+          empty.textContent = "No learned skills yet.";
+          box.appendChild(empty);
+          return;
+        }
+        for (const s of combined.slice(0, 8)) {
+          const item = document.createElement("div");
+          item.className = "plan-item";
+
+          const head = document.createElement("div");
+          head.className = "plan-head";
+          const title = document.createElement("span");
+          title.textContent = `${s.slug} v${s.version} (T${s.tier}, ${s.mode})`;
+          const tr = s.test_report || {};
+          const advPassed = tr.adversarial_passed === true;
+          const badge = document.createElement("span");
+          badge.className = "pill" + (s.status === "pending" ? " live" : (s.status === "active" ? " online" : ""));
+          badge.textContent = s.status === "pending"
+            ? (advPassed ? "pending • QA PASS" : "pending • needs QA")
+            : s.status;
+          head.appendChild(title);
+          head.appendChild(badge);
+          item.appendChild(head);
+
+          const body = document.createElement("div");
+          body.className = "plan-body";
+          const descParts = [];
+          if (s.description) descParts.push(s.description);
+          if (tr.cases_run !== undefined) {
+            descParts.push(`Fuzz: ${tr.cases_passed || 0}/${tr.cases_run} (${advPassed ? "PASS" : "FAIL"})`);
+          }
+          body.textContent = descParts.join(" — ");
+          if (body.textContent) item.appendChild(body);
+
+          const actions = document.createElement("div");
+          actions.className = "plan-actions";
+          const diagBtn = document.createElement("button");
+          diagBtn.className = "inline-btn";
+          diagBtn.textContent = "Diagnose";
+          diagBtn.onclick = () => actOnSkill("/api/skills/diagnose", s.slug, s.version);
+          actions.appendChild(diagBtn);
+
+          if (s.status === "pending") {
+            const okBtn = document.createElement("button");
+            okBtn.className = "inline-btn";
+            okBtn.textContent = "Approve";
+            okBtn.onclick = () => actOnSkill("/api/skills/approve", s.slug, s.version);
+            const noBtn = document.createElement("button");
+            noBtn.className = "inline-btn danger";
+            noBtn.textContent = "Reject";
+            noBtn.onclick = () => actOnSkill("/api/skills/reject", s.slug, s.version);
+            actions.appendChild(okBtn);
+            actions.appendChild(noBtn);
+          }
+          item.appendChild(actions);
+          box.appendChild(item);
+        }
+      } catch (_) {}
+    }
+
     refreshStatus();
     refreshPlans();
+    refreshSkills();
     refreshLogs();
     setInterval(() => {
       refreshStatus();
       refreshPlans();
+      refreshSkills();
       refreshLogs();
     }, 2000);
   </script>

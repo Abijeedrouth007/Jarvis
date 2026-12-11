@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,7 @@ class SkillManifest:
     error: str = ""
     last_runtime_error: str = ""
     failure_count: int = 0
+    code_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +76,7 @@ class SkillManifest:
             "error": self.error,
             "last_runtime_error": self.last_runtime_error,
             "failure_count": int(self.failure_count),
+            "code_sha256": self.code_sha256,
         }
 
     @classmethod
@@ -97,6 +100,7 @@ class SkillManifest:
             error=str(data.get("error") or ""),
             last_runtime_error=str(data.get("last_runtime_error") or ""),
             failure_count=int(data.get("failure_count") or 0),
+            code_sha256=str(data.get("code_sha256") or ""),
         )
 
 
@@ -311,6 +315,7 @@ class SkillRegistry:
             vdir = self.version_dir(safe_slug, target_v)
             vdir.mkdir(parents=True, exist_ok=True)
             if int(tier) == 2 and skill_code:
+                manifest.code_sha256 = hashlib.sha256(skill_code.encode("utf-8")).hexdigest()
                 (vdir / "skill.py").write_text(skill_code, encoding="utf-8")
             if int(tier) == 2 and test_code:
                 (vdir / "test_skill.py").write_text(test_code, encoding="utf-8")
@@ -323,8 +328,34 @@ class SkillRegistry:
             self._save_index_unlocked(index)
             return manifest
 
-    def approve(self, slug: str, *, version: int | None = None) -> tuple[bool, str, SkillManifest | None]:
-        """Atomically promote a pending version to active. Idempotent against cross-surface races."""
+    def record_diagnostics_report(
+        self,
+        slug: str,
+        version: int,
+        report: dict[str, Any],
+    ) -> SkillManifest | None:
+        """Atomically merge diagnostics/fuzzing results into a skill version's manifest.json."""
+        safe_slug = normalize_slug(slug)
+        with self._lock:
+            manifest = self._load_manifest_unlocked(safe_slug, int(version))
+            if manifest is None:
+                return None
+            merged = dict(manifest.test_report or {})
+            merged.update(redact_structure(dict(report or {})))
+            manifest.test_report = merged
+            manifest.updated_at = _now_iso()
+            self._save_manifest_unlocked(manifest)
+            return manifest
+
+    def approve(
+        self,
+        slug: str,
+        *,
+        version: int | None = None,
+        require_adversarial: bool = True,
+        force: bool = False,
+    ) -> tuple[bool, str, SkillManifest | None]:
+        """Atomically promote a pending version to active. Enforces pre-approval adversarial gate."""
         self.expire_stale_drafts()
         safe_slug = normalize_slug(slug)
         with self._lock:
@@ -353,6 +384,18 @@ class SkillRegistry:
                     f"Skill '{safe_slug}' v{target_v} cannot be approved because its status is '{manifest.status}'.",
                     manifest,
                 )
+
+            if require_adversarial and not force:
+                tr = manifest.test_report or {}
+                if tr.get("adversarial_passed") is not True:
+                    failures = tr.get("failures") or []
+                    reason_hint = f" Failures: {'; '.join(str(f) for f in failures[:3])}." if failures else ""
+                    return (
+                        False,
+                        f"Blocked: skill '{safe_slug}' v{target_v} has not passed pre-approval adversarial diagnostics.{reason_hint} "
+                        f"Run 'skill diagnose {safe_slug}' first.",
+                        manifest,
+                    )
 
             prev_active = rec.get("active_version")
             if prev_active is not None and int(prev_active) != target_v:

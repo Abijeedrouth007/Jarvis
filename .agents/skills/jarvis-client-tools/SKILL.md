@@ -36,7 +36,7 @@ Follow this procedure whenever adding or modifying local capabilities for Jarvis
 - Add matching shortcuts to `parse_text_command()` so new tools can be tested for $0 via `--text` mode.
 
 ## 5. Verify Locally Before Voice Testing ($0)
-Run from `c:\Users\rauth\Jarvis`:
+Run from the project root directory:
 1. Add/update `unittest` tests in `tests/` invoking every new tool through `await client_tools.handle("<tool_name>", {...})`. **Mock all external HTTP / Google API calls** so unit tests run 100% offline in <1s.
 2. Run unit tests + syntax check:
    ```powershell
@@ -49,7 +49,7 @@ Run from `c:\Users\rauth\Jarvis`:
    ```
 
 ## 6. Register & Publish on ElevenLabs
-- ElevenLabs only invokes Python Client Tools that are registered on the `jarvis` agent (`https://elevenlabs.io/app/agents/agents/agent_5501m9a9qp13ewfa5r7asvjhjdkm`).
+- ElevenLabs only invokes Python Client Tools that are registered on your `jarvis` agent (`https://elevenlabs.io/app/agents/agents/<your_agent_id>`).
 - **CRITICAL — Timeout Rule:** Always enable **Wait for response** (`expects_response: true`) AND set **Response timeout** (`response_timeout_secs`) to **`20` seconds** (never leave at the `1`-second default, which causes silent timeouts and duplicate retries on any HTTP/API/PC tool).
 - If an existing local tool is upgraded to call a network API, also bump its ElevenLabs **Response timeout** to `20` seconds.
 - Click **Publish** if agent-branch changes are pending.

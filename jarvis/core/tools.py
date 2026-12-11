@@ -9,6 +9,8 @@ from elevenlabs.conversational_ai.conversation import ClientTools
 
 from jarvis.core.audio_cues import play_action_chime
 from jarvis.pc.cursor_control import screen_cursor as run_screen_cursor
+from jarvis.pc.gemini_handoff import handoff_gemini_task as run_handoff_gemini_task
+from jarvis.integrations.gemini_reports import build_daily_briefing as run_daily_briefing
 from jarvis.integrations.google_calendar import (
     create_calendar_event,
     delete_calendar_event as cal_delete_event,
@@ -25,7 +27,12 @@ from jarvis.integrations.n8n_bridge import trigger_n8n_automation as run_n8n_aut
 from jarvis.core.memory import JarvisMemory
 from jarvis.core.notifications import BackgroundNotification, NotificationCenter
 from jarvis.core.skill_author import SkillAuthor, format_skill_preview
-from jarvis.core.skill_diagnostics import build_diagnostics_report, format_diagnostics_report
+from jarvis.core.skill_diagnostics import (
+    build_diagnostics_report,
+    diagnose_skills,
+    format_diagnostics_report,
+    format_targeted_skill_audit,
+)
 from jarvis.core.skill_registry import SkillRegistry, normalize_slug
 from jarvis.core.skill_runner import run_skill as execute_registered_skill
 from jarvis.core.task_orchestrator import (
@@ -42,6 +49,7 @@ from jarvis.pc.pc_control import (
 from jarvis.core.trace import TraceLogger, is_dry_run_enabled
 from jarvis.pc.vision_tools import (
     ask_screen as vision_ask_screen,
+    clear_clipboard as vision_clear_clipboard,
     debug_clipboard as vision_debug_clipboard,
     read_clipboard as vision_read_clipboard,
 )
@@ -60,6 +68,7 @@ _CHIME_SKIP_PREFIXES = (
     "invalid",
     "aborted",
     "unsupported",
+    "preview",
 )
 
 
@@ -80,6 +89,10 @@ def _should_play_action_chime(
             return False
     if name in {"open_folder", "open_target"} and _safe_bool(params.get("list_only"), default=False):
         return False
+    if name == "handoff_gemini_task":
+        handoff_action = str(params.get("action", "handoff") or "handoff").strip().lower()
+        if handoff_action in {"list", "history", "show", "link_report", "link"}:
+            return False
     stripped = (result or "").strip()
     if not stripped:
         return False
@@ -227,8 +240,8 @@ def create_client_tools(
         client_tools.register(name, wrapped)
 
     def save_note(parameters: dict[str, Any]) -> str:
-        content = str(parameters.get("content", "")).strip()
-        durability = str(parameters.get("durability", "durable")).strip() or "durable"
+        content = str(parameters.get("content") or "").strip()
+        durability = str(parameters.get("durability") or "durable").strip() or "durable"
         print(f"[Tool] save_note(content={content!r}, durability={durability!r})")
         if not content:
             return "Could not save note because content was empty."
@@ -236,7 +249,7 @@ def create_client_tools(
         return f"Saved note #{note['id']} ({note['durability']}): {note['content']}"
 
     def get_notes(parameters: dict[str, Any]) -> str:
-        query = str(parameters.get("query", "")).strip()
+        query = str(parameters.get("query") or "").strip()
         print(f"[Tool] get_notes(query={query!r})")
         notes = memory.get_notes(query=query)
         if not notes:
@@ -247,7 +260,7 @@ def create_client_tools(
         return f"Saved notes: {formatted}"
 
     def delete_note(parameters: dict[str, Any]) -> str:
-        query = str(parameters.get("query", "")).strip()
+        query = str(parameters.get("query") or "").strip()
         print(f"[Tool] delete_note(query={query!r})")
         if not query:
             return "Please tell me which note ID or keyword you want to delete."
@@ -257,8 +270,8 @@ def create_client_tools(
         return f"Deleted note #{removed['id']}: {removed['content']}"
 
     def add_task(parameters: dict[str, Any]) -> str:
-        title = str(parameters.get("title", "")).strip()
-        due_time = str(parameters.get("due_time", "")).strip()
+        title = str(parameters.get("title") or "").strip()
+        due_time = str(parameters.get("due_time") or "").strip()
         print(f"[Tool] add_task(title={title!r}, due_time={due_time!r})")
         if not title:
             return "Could not add task because title was empty."
@@ -272,10 +285,11 @@ def create_client_tools(
             return f"Added task '{task['title']}' (saved locally)."
 
     def complete_task(parameters: dict[str, Any]) -> str:
-        title = str(parameters.get("title", "")).strip()
+        title = str(parameters.get("title") or "").strip()
         print(f"[Tool] complete_task(title={title!r})")
         if not title:
             return "Please provide the task title to complete."
+        google_scope_hint = ""
         try:
             gt_result = complete_google_task(title=title)
             if gt_result.startswith("Marked "):
@@ -283,10 +297,19 @@ def create_client_tools(
                 return gt_result
         except Exception as exc:
             print(f"[Google Tasks fallback] complete_task: {exc}")
+            if "insufficient" in str(exc).lower() or "403" in str(exc):
+                google_scope_hint = " (Google Tasks OAuth needs re-auth: run google_auth.py --auth --force)"
         completed = memory.complete_task(title)
         if completed is None:
-            return f"No pending task matched '{title}'."
-        return f"Marked task '{completed['title']}' as completed."
+            still_pending = memory.get_tasks(include_done=False)
+            pending_titles = "; ".join(str(t.get("title") or "") for t in still_pending[:6])
+            if pending_titles:
+                return (
+                    f"Verification failed: no pending task matched '{title}'. "
+                    f"Still pending: {pending_titles}.{google_scope_hint}"
+                )
+            return f"Verification failed: no pending task matched '{title}'.{google_scope_hint}"
+        return f"Marked task '{completed['title']}' as completed.{google_scope_hint}"
 
     def get_schedule(parameters: dict[str, Any]) -> str:
         print("[Tool] get_schedule()")
@@ -312,8 +335,8 @@ def create_client_tools(
         return " | ".join(parts)
 
     def set_preference(parameters: dict[str, Any]) -> str:
-        key = str(parameters.get("key", "")).strip()
-        value = str(parameters.get("value", "")).strip()
+        key = str(parameters.get("key") or "").strip()
+        value = str(parameters.get("value") or "").strip()
         print(f"[Tool] set_preference(key={key!r}, value={value!r}, mode={normalized_mode!r})")
         if not key:
             return "Could not save preference because key was empty."
@@ -331,15 +354,15 @@ def create_client_tools(
         return now.strftime("It is %A, %B %d, %Y at %I:%M %p.")
 
     def get_weather(parameters: dict[str, Any]) -> str:
-        city = str(parameters.get("city", "")).strip()
+        city = str(parameters.get("city") or "").strip()
         if not city:
             city = memory.get_preference("city", "").strip()
         print(f"[Tool] get_weather(city={city!r})")
         return fetch_weather(city)
 
     def web_search(parameters: dict[str, Any]) -> str:
-        query = str(parameters.get("query", "")).strip()
-        mode = str(parameters.get("mode", "quick")).strip().lower() or "quick"
+        query = str(parameters.get("query") or "").strip()
+        mode = str(parameters.get("mode") or "quick").strip().lower() or "quick"
         print(f"[Tool] web_search(query={query!r}, mode={mode!r})")
         answer, sources = (
             gemini_web_search(query, mode=mode) if mode != "quick" else gemini_web_search(query)
@@ -354,12 +377,12 @@ def create_client_tools(
         return answer
 
     def add_calendar_event(parameters: dict[str, Any]) -> str:
-        title = str(parameters.get("title", "")).strip()
-        start_time = str(parameters.get("start_time", "")).strip()
+        title = str(parameters.get("title") or "").strip()
+        start_time = str(parameters.get("start_time") or "").strip()
         duration_minutes = _safe_int(parameters.get("duration_minutes"), 30) or 30
         reminder_val = _safe_int(parameters.get("reminder_minutes"), 10)
         reminder_minutes = 10 if reminder_val is None else reminder_val
-        description = str(parameters.get("description", "")).strip()
+        description = str(parameters.get("description") or "").strip()
         print(
             f"[Tool] add_calendar_event(title={title!r}, start_time={start_time!r}, "
             f"reminder_minutes={reminder_minutes})"
@@ -378,8 +401,8 @@ def create_client_tools(
         return list_calendar_events(days_ahead=days_ahead)
 
     def reschedule_calendar_event(parameters: dict[str, Any]) -> str:
-        title = str(parameters.get("title", "")).strip()
-        new_start_time = str(parameters.get("new_start_time", "")).strip()
+        title = str(parameters.get("title") or "").strip()
+        new_start_time = str(parameters.get("new_start_time") or "").strip()
         duration_minutes = _safe_int(parameters.get("duration_minutes"), None)
         print(
             f"[Tool] reschedule_calendar_event(title={title!r}, "
@@ -392,7 +415,7 @@ def create_client_tools(
         )
 
     def delete_calendar_event(parameters: dict[str, Any]) -> str:
-        title = str(parameters.get("title", "")).strip()
+        title = str(parameters.get("title") or "").strip()
         confirm = _safe_bool(parameters.get("confirm"), default=False)
         print(f"[Tool] delete_calendar_event(title={title!r}, confirm={confirm})")
         return cal_delete_event(title=title, confirm=confirm)
@@ -412,7 +435,7 @@ def create_client_tools(
 
     def open_website(parameters: dict[str, Any]) -> str:
         site_name = str(parameters.get("site_name", "") or parameters.get("name", "")).strip()
-        query = str(parameters.get("query", "")).strip()
+        query = str(parameters.get("query") or "").strip()
         autoplay = _safe_bool(parameters.get("autoplay"), default=False)
         confirm = _safe_bool(parameters.get("confirm"), default=False)
         print(
@@ -429,7 +452,7 @@ def create_client_tools(
         )
 
     def pc_control(parameters: dict[str, Any]) -> str:
-        action = str(parameters.get("action", "")).strip()
+        action = str(parameters.get("action") or "").strip()
         level = _safe_int(parameters.get("level"), None)
         confirm = _safe_bool(parameters.get("confirm"), default=False)
         print(
@@ -445,17 +468,25 @@ def create_client_tools(
         )
 
     def read_clipboard(parameters: dict[str, Any]) -> str:
+        clear = _safe_bool(parameters.get("clear"), default=False)
         debug = _safe_bool(parameters.get("debug"), default=False)
-        question = str(parameters.get("question", "")).strip()
-        print(f"[Tool] read_clipboard(debug={debug}, question={question!r})")
+        question = str(parameters.get("question") or "").strip()
+        print(f"[Tool] read_clipboard(clear={clear}, debug={debug}, question={question!r})")
+        if clear:
+            return vision_clear_clipboard(dry_run=effective_dry_run)
         if debug or question:
             return vision_debug_clipboard(question=question)
         return vision_read_clipboard()
 
     def ask_screen(parameters: dict[str, Any]) -> str:
-        question = str(parameters.get("question", "")).strip() or "What is on my screen?"
-        print(f"[Tool] ask_screen(question={question!r}, dry_run={effective_dry_run})")
-        result = vision_ask_screen(question=question, dry_run=effective_dry_run)
+        question = str(parameters.get("question") or "").strip() or "What is on my screen?"
+        save_only = _safe_bool(parameters.get("save_only"), default=False)
+        print(f"[Tool] ask_screen(question={question!r}, save_only={save_only}, dry_run={effective_dry_run})")
+        result = (
+            vision_ask_screen(question=question, dry_run=effective_dry_run, save_only=True)
+            if save_only
+            else vision_ask_screen(question=question, dry_run=effective_dry_run)
+        )
         if trace_logger is not None and (
             "couldn't analyze" in result.lower() or "couldn't capture" in result.lower()
         ):
@@ -463,10 +494,10 @@ def create_client_tools(
         return result
 
     def screen_cursor(parameters: dict[str, Any]) -> str:
-        target = str(parameters.get("target", "")).strip()
+        target = str(parameters.get("target") or "").strip()
         action = str(parameters.get("action", "click") or "click").strip() or "click"
         confirm = _safe_bool(parameters.get("confirm"), default=False)
-        text = str(parameters.get("text", "")).strip()
+        text = str(parameters.get("text") or "").strip()
         refine = _safe_bool(parameters.get("refine"), default=False)
         press_enter = _safe_bool(parameters.get("press_enter"), default=False)
         raw_x = parameters.get("x")
@@ -492,9 +523,49 @@ def create_client_tools(
             kwargs["y"] = coord_y
         return run_screen_cursor(**kwargs)
 
+    def handoff_gemini_task(parameters: dict[str, Any]) -> str:
+        action = str(parameters.get("action", "handoff") or "handoff").strip().lower()
+        handoff_id = parameters.get("handoff_id") or parameters.get("id")
+        goal = str(parameters.get("goal", "") or parameters.get("task", "")).strip()
+        schedule = str(parameters.get("schedule", "") or "").strip()
+        output_format = str(parameters.get("output_format", "") or "").strip()
+        guardrails = str(parameters.get("guardrails", "") or "").strip()
+        context = str(parameters.get("context", "") or "").strip()
+        report_target = str(parameters.get("report_target", "") or "").strip()
+        plan_id = _safe_int(parameters.get("plan_id"), None)
+        confirm = _safe_bool(parameters.get("confirm"), default=False)
+        tainted = _safe_bool(parameters.get("tainted"), default=bool(context))
+        raw_auto_submit = parameters.get("auto_submit")
+        auto_submit = (
+            _safe_bool(raw_auto_submit, default=False)
+            if raw_auto_submit is not None
+            else None
+        )
+        print(
+            f"[Tool] handoff_gemini_task(action={action!r}, goal={goal!r}, "
+            f"handoff_id={handoff_id!r}, confirm={confirm}, tainted={tainted}, dry_run={effective_dry_run})"
+        )
+        return run_handoff_gemini_task(
+            goal=goal,
+            action=action,
+            handoff_id=handoff_id,
+            schedule=schedule,
+            output_format=output_format,
+            guardrails=guardrails,
+            context=context,
+            report_target=report_target,
+            plan_id=plan_id,
+            confirm=confirm,
+            tainted=tainted,
+            auto_submit=auto_submit,
+            dry_run=effective_dry_run,
+            memory=memory,
+            trace_logger=trace_logger,
+        )
+
     def delegate_task(parameters: dict[str, Any]) -> str:
         goal = str(parameters.get("goal", "") or parameters.get("task", "")).strip()
-        extra_context = str(parameters.get("context", "")).strip()
+        extra_context = str(parameters.get("context") or "").strip()
         tainted = _safe_bool(parameters.get("tainted"), default=bool(extra_context))
         print(f"[Tool] delegate_task(goal={goal!r}, mode={normalized_mode!r}, tainted={tainted})")
         if not goal:
@@ -516,7 +587,7 @@ def create_client_tools(
         action = str(parameters.get("action", "list") or "list").strip().lower()
         plan_id = str(parameters.get("plan_id", "") or parameters.get("id", "")).strip()
         token = str(parameters.get("approval_token", "") or parameters.get("token", "")).strip() or None
-        reason = str(parameters.get("reason", "")).strip()
+        reason = str(parameters.get("reason") or "").strip()
         print(f"[Tool] manage_task_plan(action={action!r}, plan_id={plan_id!r}, mode={normalized_mode!r})")
 
         if action in {"list", "pending"}:
@@ -567,11 +638,11 @@ def create_client_tools(
         )
 
     def trigger_n8n_automation(parameters: dict[str, Any]) -> str:
-        action = str(parameters.get("action", "")).strip()
-        to = str(parameters.get("to", "")).strip()
-        subject = str(parameters.get("subject", "")).strip()
-        message = str(parameters.get("message", "")).strip()
-        query = str(parameters.get("query", "")).strip()
+        action = str(parameters.get("action") or "").strip()
+        to = str(parameters.get("to") or "").strip()
+        subject = str(parameters.get("subject") or "").strip()
+        message = str(parameters.get("message") or "").strip()
+        query = str(parameters.get("query") or "").strip()
         payload = parameters.get("payload")
         confirm = _safe_bool(parameters.get("confirm"), default=False)
         print(
@@ -606,9 +677,36 @@ def create_client_tools(
             return add_task(parameters)
         if action in {"complete", "done", "finish"}:
             return complete_task(parameters)
+        if action in {"briefing", "brief", "daily_briefing", "today"}:
+            include_report = _safe_bool(parameters.get("include_gemini_report"), default=True)
+            days_ahead = _safe_int(parameters.get("days_ahead"), 1) or 1
+            print(
+                f"[Tool] manage_tasks(action={action!r}, include_gemini_report={include_report}, "
+                f"days_ahead={days_ahead})"
+            )
+            return run_daily_briefing(
+                memory,
+                include_gemini_report=include_report,
+                days_ahead=days_ahead,
+                calendar_fetcher=lambda d: list_calendar_events(days_ahead=d),
+                tasks_fetcher=lambda: list_google_tasks(include_completed=False),
+            )
         if action in {"list", "get", "schedule", "show"}:
+            if _safe_bool(parameters.get("include_gemini_report"), default=False):
+                days_ahead = _safe_int(parameters.get("days_ahead"), 1) or 1
+                print(
+                    f"[Tool] manage_tasks(action={action!r}, include_gemini_report=True, "
+                    f"days_ahead={days_ahead})"
+                )
+                return run_daily_briefing(
+                    memory,
+                    include_gemini_report=True,
+                    days_ahead=days_ahead,
+                    calendar_fetcher=lambda d: list_calendar_events(days_ahead=d),
+                    tasks_fetcher=lambda: list_google_tasks(include_completed=False),
+                )
             return get_schedule(parameters)
-        return f"Unknown manage_tasks action '{action}'. Use 'add', 'complete', or 'list'."
+        return f"Unknown manage_tasks action '{action}'. Use 'add', 'complete', 'list', or 'briefing'."
 
     def manage_calendar(parameters: dict[str, Any]) -> str:
         action = str(parameters.get("action", "get") or "get").strip().lower()
@@ -624,7 +722,7 @@ def create_client_tools(
 
     def open_target(parameters: dict[str, Any]) -> str:
         kind = str(parameters.get("kind", "") or parameters.get("type", "")).strip().lower()
-        name = str(parameters.get("name", "")).strip()
+        name = str(parameters.get("name") or "").strip()
         if not kind:
             if parameters.get("app_name"):
                 kind = "app"
@@ -674,12 +772,14 @@ def create_client_tools(
 
         if action in {"diagnose", "diagnostics", "errors", "health"}:
             trace_path = trace_logger.path if trace_logger is not None else Path("logs") / "trace.jsonl"
-            report = build_diagnostics_report(
+            report = diagnose_skills(
+                registry=skills_reg,
                 trace_path=trace_path,
-                skills_dir=skills_reg.base_dir,
                 project_root=Path(__file__).resolve().parent.parent.parent,
-                target_path=name or goal,
+                target_slug=name or goal or None,
             )
+            if report.get("mode") == "targeted":
+                return format_targeted_skill_audit(report)
             return format_diagnostics_report(report)
 
         if action in {"list", "show"}:
@@ -739,7 +839,11 @@ def create_client_tools(
                     f"Confirmation required before activating skill '{pending.slug}' v{pending.version}.\n"
                     f"{format_skill_preview(pending)}"
                 )
-            _, msg, _ = skills_reg.approve(name)
+            # Local CLI --force only (never exposed to voice/LLM schemas unless text_mode=True)
+            force_approve = bool(text_mode and _safe_bool(parameters.get("force"), default=False))
+            if force_approve and trace_logger is not None:
+                trace_logger.log("skill_force_approve", slug=pending.slug, version=pending.version)
+            _, msg, _ = skills_reg.approve(name, force=force_approve)
             return msg
 
         if action in {"reject", "discard"}:
@@ -799,7 +903,7 @@ def create_client_tools(
             "Use 'diagnose', 'list', 'propose', 'inspect', 'approve', 'reject', 'run', 'rollback', or 'delete'."
         )
 
-    # Consolidated 16-tool surface (11 daily, 10 pc, 16 all)
+    # Consolidated 17-tool surface (11 daily, 11 pc, 17 all)
     _register("manage_notes", manage_notes, domain="daily")
     _register("manage_tasks", manage_tasks, domain="daily")
     _register("manage_calendar", manage_calendar, domain="daily")
@@ -816,6 +920,7 @@ def create_client_tools(
     _register("read_clipboard", read_clipboard, domain="pc")
     _register("ask_screen", ask_screen, domain="pc")
     _register("screen_cursor", screen_cursor, domain="pc")
+    _register("handoff_gemini_task", handoff_gemini_task, domain="pc")
 
     # Backwards-compatible legacy alias dispatcher (preserves mode isolation, --text, fast_path, and ElevenLabs)
     _legacy_aliases: dict[str, tuple[str, dict[str, Any]]] = {
@@ -835,6 +940,15 @@ def create_client_tools(
     }
 
     _orig_handle = client_tools.handle
+    _orig_is_registered = client_tools.is_registered
+
+    def _is_registered_with_aliases(tool_name: str) -> bool:
+        if _orig_is_registered(tool_name):
+            return True
+        if tool_name in _legacy_aliases:
+            target_tool, _ = _legacy_aliases[tool_name]
+            return _orig_is_registered(target_tool)
+        return False
 
     async def _handle_with_aliases(tool_name: str, parameters: dict[str, Any]) -> Any:
         if tool_name not in client_tools.tools and tool_name in _legacy_aliases:
@@ -845,6 +959,7 @@ def create_client_tools(
                 return await _orig_handle(target_tool, merged)
         return await _orig_handle(tool_name, parameters)
 
+    client_tools.is_registered = _is_registered_with_aliases  # type: ignore[method-assign]
     client_tools.handle = _handle_with_aliases  # type: ignore[method-assign]
 
     return client_tools

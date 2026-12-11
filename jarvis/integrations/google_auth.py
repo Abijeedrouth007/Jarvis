@@ -7,6 +7,7 @@ from typing import Any
 SCOPES = [
     "https://www.googleapis.com/auth/calendar.events",
     "https://www.googleapis.com/auth/tasks",
+    "https://www.googleapis.com/auth/drive.readonly",
 ]
 
 DEFAULT_CREDENTIALS_PATH = Path(__file__).resolve().parents[2] / "credentials.json"
@@ -78,7 +79,7 @@ def get_google_service(
     force_reauth: bool = False,
     required_scopes: list[str] | None = None,
 ):
-    """Build an authenticated Google API service client."""
+    """Build an authenticated Google API service client with a bounded HTTP timeout."""
     from googleapiclient.discovery import build
 
     creds = get_google_credentials(
@@ -88,11 +89,18 @@ def get_google_service(
         force_reauth=force_reauth,
         required_scopes=required_scopes,
     )
-    return build(api_name, api_version, credentials=creds)
+    try:
+        import google_auth_httplib2
+        import httplib2
+
+        authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=10))
+        return build(api_name, api_version, http=authed_http)
+    except Exception:
+        return build(api_name, api_version, credentials=creds)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Jarvis Unified Google OAuth (Calendar + Tasks)")
+    parser = argparse.ArgumentParser(description="Jarvis Unified Google OAuth (Calendar + Tasks + Drive Read-Only)")
     parser.add_argument(
         "--auth",
         action="store_true",

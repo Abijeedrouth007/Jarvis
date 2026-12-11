@@ -129,6 +129,9 @@ def _is_default_playback_allowed() -> bool:
     return True
 
 
+_PLAY_LOCK = threading.Lock()
+
+
 def _play_wav_windows_daemon(wav_bytes: bytes) -> None:
     """Play an in-memory WAV buffer asynchronously via a daemon thread.
 
@@ -140,10 +143,11 @@ def _play_wav_windows_daemon(wav_bytes: bytes) -> None:
         return
 
     def _worker() -> None:
-        try:
-            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
-        except Exception:
-            pass
+        with _PLAY_LOCK:
+            try:
+                winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+            except Exception:
+                pass
 
     thread = threading.Thread(
         target=_worker,

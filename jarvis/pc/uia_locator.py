@@ -30,6 +30,12 @@ _UIA_BOUNDING_RECTANGLE_PROP_ID = 30001
 _UIA_CONTROL_TYPE_PROP_ID = 30003
 _UIA_NAME_PROP_ID = 30005
 _UIA_IS_OFFSCREEN_PROP_ID = 30022
+_UIA_SELECTION_ITEM_IS_SELECTED_PROP_ID = 30079
+_UIA_TOGGLE_TOGGLE_STATE_PROP_ID = 30086
+_UIA_LEGACY_STATE_PROP_ID = 30093
+_UIA_ARIA_PROPERTIES_PROP_ID = 30102
+
+_LEGACY_STATE_ACTIVE_MASK = 0x02 | 0x08 | 0x10  # SELECTED | PRESSED | CHECKED
 
 # UIA ControlType ID -> normalized short label
 _CONTROL_TYPE_NAMES: dict[int, str] = {
@@ -880,9 +886,226 @@ def locate_uia_target(
     )
 
 
+def _read_cached_active_state(elem: Any) -> bool | None:
+    """Inspect cached UIA SelectionItem / Toggle / LegacyIAccessible / AriaProperties active state.
+
+    Returns True if active/selected/pressed, False if explicitly inactive, or None if unavailable.
+    """
+    saw_any_state = False
+
+    try:
+        sel = elem.GetCachedPropertyValue(_UIA_SELECTION_ITEM_IS_SELECTED_PROP_ID)
+        if isinstance(sel, bool):
+            saw_any_state = True
+            if sel:
+                return True
+    except Exception:
+        pass
+
+    try:
+        tog = elem.GetCachedPropertyValue(_UIA_TOGGLE_TOGGLE_STATE_PROP_ID)
+        if isinstance(tog, int) and not isinstance(tog, bool) and tog in (0, 1, 2):
+            saw_any_state = True
+            if tog == 1:
+                return True
+    except Exception:
+        pass
+
+    try:
+        legacy_state = elem.GetCachedPropertyValue(_UIA_LEGACY_STATE_PROP_ID)
+        if isinstance(legacy_state, int) and not isinstance(legacy_state, bool):
+            saw_any_state = True
+            if legacy_state & _LEGACY_STATE_ACTIVE_MASK:
+                return True
+    except Exception:
+        pass
+
+    try:
+        aria_raw = elem.GetCachedPropertyValue(_UIA_ARIA_PROPERTIES_PROP_ID)
+        if isinstance(aria_raw, str) and aria_raw.strip():
+            lowered = aria_raw.lower()
+            if any(tok in lowered for tok in ("pressed=", "selected=", "checked=")):
+                saw_any_state = True
+                if any(
+                    tok in lowered
+                    for tok in ("pressed=true", "selected=true", "checked=true")
+                ):
+                    return True
+    except Exception:
+        pass
+
+    return False if saw_any_state else None
+
+
+_GEMINI_TOGGLE_TYPES = frozenset(
+    {"Button", "TabItem", "RadioButton", "CheckBox", "MenuItem", "ListItem", "SplitButton", "Custom"}
+)
+_GEMINI_TOGGLE_NAMES = frozenset({"task", "tasks", "task mode", "gemini tasks"})
+_GEMINI_PROMPT_KEYWORDS = ("ask gemini", "enter a prompt", "prompt", "message", "describe your task", "task")
+
+
+def inspect_foreground_gemini_uia(
+    *,
+    max_depth: int = 14,
+    max_nodes: int = 600,
+    timeout_secs: float = 2.0,
+) -> dict[str, Any]:
+    """Tier-1 UIA fast-lane inspector for the foreground Gemini browser window.
+
+    Walks only the active foreground window (bounded by depth/nodes/timeout) to detect:
+      - Whether a Sign-in screen is shown.
+      - The `Task` / `Tasks` mode toggle coordinates and active/selected state.
+      - The Gemini prompt input box coordinates.
+    """
+    empty: dict[str, Any] = {
+        "available": False,
+        "task_toggle": None,
+        "prompt_box": None,
+        "sign_in_detected": False,
+        "nodes_visited": 0,
+        "reason": "UIA unavailable on non-Windows platform.",
+    }
+    if sys.platform != "win32":
+        return empty
+
+    enable_dpi_awareness()
+    user32 = ctypes.windll.user32
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    if not fg_hwnd:
+        empty["reason"] = "No foreground window handle."
+        return empty
+
+    try:
+        uia_mod = _load_uia_module()
+        import comtypes.client  # type: ignore[import-not-found]
+    except Exception as exc:
+        empty["reason"] = f"UIA COM unavailable: {exc}"
+        return empty
+
+    deadline = time.monotonic() + max(0.2, float(timeout_secs))
+    visited = 0
+    task_toggle: dict[str, Any] | None = None
+    prompt_box: dict[str, Any] | None = None
+    prompt_box_score = -1
+    sign_in_detected = False
+
+    try:
+        with _ComThreadScope():
+            uia = comtypes.client.CreateObject(
+                uia_mod.CUIAutomation,
+                interface=uia_mod.IUIAutomation,
+            )
+            cache_req = uia.CreateCacheRequest()
+            for prop_id in (
+                _UIA_NAME_PROP_ID,
+                _UIA_CONTROL_TYPE_PROP_ID,
+                _UIA_BOUNDING_RECTANGLE_PROP_ID,
+                _UIA_IS_OFFSCREEN_PROP_ID,
+                _UIA_SELECTION_ITEM_IS_SELECTED_PROP_ID,
+                _UIA_TOGGLE_TOGGLE_STATE_PROP_ID,
+                _UIA_LEGACY_STATE_PROP_ID,
+                _UIA_ARIA_PROPERTIES_PROP_ID,
+            ):
+                try:
+                    cache_req.AddProperty(prop_id)
+                except Exception:
+                    pass
+
+            walker = uia.ControlViewWalker
+            root_elem = uia.ElementFromHandleBuildCache(wintypes.HWND(fg_hwnd), cache_req)
+            if not root_elem:
+                empty["reason"] = "Could not bind UIA to foreground window."
+                return empty
+
+            queue: deque[tuple[Any, int]] = deque([(root_elem, 0)])
+            while queue and visited < max_nodes and time.monotonic() < deadline:
+                node, depth = queue.popleft()
+                visited += 1
+
+                snap = _extract_cached_snapshot(node, "foreground")
+                if snap is not None and depth > 0:
+                    name_low = " ".join(snap.name.lower().split())
+                    if (
+                        snap.control_type in {"Button", "Hyperlink", "Text", "Document"}
+                        and (name_low == "sign in" or "sign in to" in name_low or "choose an account" in name_low)
+                    ):
+                        sign_in_detected = True
+
+                    if snap.control_type in _GEMINI_TOGGLE_TYPES and (
+                        name_low in _GEMINI_TOGGLE_NAMES
+                        or name_low.startswith("task ")
+                        or name_low.endswith(" task")
+                    ):
+                        cx, cy = snap.center
+                        is_active = _read_cached_active_state(node)
+                        candidate = {
+                            "name": snap.name,
+                            "control_type": snap.control_type,
+                            "x": cx,
+                            "y": cy,
+                            "is_active": is_active,
+                        }
+                        if task_toggle is None or (
+                            name_low in _GEMINI_TOGGLE_NAMES
+                            and str(task_toggle.get("name", "")).lower() not in _GEMINI_TOGGLE_NAMES
+                        ):
+                            task_toggle = candidate
+
+                    if snap.control_type in {"Edit", "ComboBox", "Document"} and snap.width >= 160 and snap.height >= 24:
+                        score = 0
+                        if snap.control_type == "Edit":
+                            score += 20
+                        if any(kw in name_low for kw in _GEMINI_PROMPT_KEYWORDS):
+                            score += 50
+                        # Exclude Chrome's top address bar (typically y < 140)
+                        cx, cy = snap.center
+                        if cy >= 150 and score > prompt_box_score:
+                            prompt_box_score = score
+                            prompt_box = {
+                                "name": snap.name,
+                                "control_type": snap.control_type,
+                                "x": cx,
+                                "y": cy,
+                            }
+
+                if depth >= max_depth:
+                    continue
+                try:
+                    child = walker.GetFirstChildElementBuildCache(node, cache_req)
+                except Exception:
+                    child = None
+                while child and visited < max_nodes and time.monotonic() < deadline:
+                    queue.append((child, depth + 1))
+                    try:
+                        child = walker.GetNextSiblingElementBuildCache(child, cache_req)
+                    except Exception:
+                        break
+    except Exception as exc:
+        return {
+            "available": False,
+            "task_toggle": task_toggle,
+            "prompt_box": prompt_box,
+            "sign_in_detected": sign_in_detected,
+            "nodes_visited": visited,
+            "reason": f"UIA inspection failed: {exc}",
+        }
+
+    return {
+        "available": visited > 1,
+        "task_toggle": task_toggle,
+        "prompt_box": prompt_box,
+        "sign_in_detected": sign_in_detected,
+        "nodes_visited": visited,
+        "reason": "ok" if task_toggle is not None else "Task toggle not found in UIA tree.",
+    }
+
+
 __all__ = [
     "UIAElementSnapshot",
     "collect_uia_elements",
     "score_and_match_elements",
     "locate_uia_target",
+    "inspect_foreground_gemini_uia",
 ]

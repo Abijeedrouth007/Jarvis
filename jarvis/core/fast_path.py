@@ -15,6 +15,8 @@ KNOWN_WEBSITES: frozenset[str] = frozenset(
         "gmail",
         "calendar",
         "chatgpt",
+        "gemini",
+        "linkedin",
         "elevenlabs",
         "wikipedia",
     }
@@ -281,7 +283,7 @@ _OPEN_AND_SEARCH_SITE_RE = re.compile(
     re.IGNORECASE,
 )
 _DEEP_RESEARCH_RE = re.compile(
-    r"^(?:deep\s+)?research\s+(?:on\s+|about\s+)?(?P<topic>.+)$",
+    r"^(?:deep\s+research|research\s+(?:on|about))\s+(?P<topic>.+)$",
     re.IGNORECASE,
 )
 _MINIMIZE_ALL_RE = re.compile(
@@ -318,7 +320,7 @@ _CLOSE_TAB_RE = re.compile(
     re.IGNORECASE,
 )
 _HOVER_CURSOR_RE = re.compile(
-    r"^(?:hover(?:\s+(?:over|on|at|onto))?|move(?:\s+(?:the\s+)?cursor)?\s+(?:to|over|onto)|point\s+(?:at|to))\s+(?:the\s+)?(?P<target>.+)$",
+    r"^(?:hover(?:\s+(?:over|on|at|onto))?|move\s+(?:the\s+)?(?:cursor|mouse)\s+(?:to|over|onto)|point\s+(?:the\s+)?(?:cursor|mouse)\s+(?:at|to))\s+(?:the\s+)?(?P<target>.+)$",
     re.IGNORECASE,
 )
 

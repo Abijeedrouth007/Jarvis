@@ -341,11 +341,14 @@ def _telegram_model_chain(primary: str) -> tuple[str, ...]:
 
 def _is_retryable_gemini_error(exc: Exception) -> bool:
     msg = str(exc).lower()
-    return any(tok in msg for tok in ("429", "resource_exhausted", "503", "unavailable", "timeout", "overloaded"))
+    return any(
+        tok in msg
+        for tok in ("429", "resource_exhausted", "503", "unavailable", "timeout", "overloaded", "404", "not_found")
+    )
 
 
 def _format_gemini_error(exc: Exception) -> str:
-    msg = str(exc)
+    msg = redact_secrets(str(exc))
     if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
         return (
             "Gemini free-tier quota is temporarily reached (429). "
@@ -362,7 +365,7 @@ def _transcribe_ogg_with_gemini_sync(audio_bytes: bytes, api_key: str, model: st
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options={"timeout": 20_000})
     last_exc: Exception | None = None
     for idx, candidate in enumerate(_telegram_model_chain(model)):
         try:
@@ -402,7 +405,7 @@ def _ask_gemini_router_sync(
     from jarvis.channels.gemini_live import build_gemini_tool_declarations
 
     declarations = build_gemini_tool_declarations(client_tools, include_behavior=False)
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options={"timeout": 20_000})
     config = types.GenerateContentConfig(
         system_instruction=system_prompt,
         tools=[types.Tool(function_declarations=declarations)] if declarations else None,
@@ -718,7 +721,10 @@ class TelegramJarvisBridge:
             )
 
         # 1. Zero-cost fast_path / CLI shortcut routing first
-        parsed = parse_text_command(cleaned)
+        try:
+            parsed = parse_text_command(cleaned)
+        except (ValueError, json.JSONDecodeError):
+            parsed = None
         if parsed is not None:
             tool_name, params = parsed
             return await self._execute_tool_for_user(
@@ -803,10 +809,10 @@ class TelegramJarvisBridge:
         uid = getattr(user, "id", None)
         if not self._check_auth(uid, "stop"):
             return
-        raw_text = str(getattr(update.message, "text", "") or "").lower()
+        raw_words = set(str(getattr(update.message, "text", "") or "").lower().split())
         runner = self._launcher_action or _call_local_launcher
-        if any(word in raw_text for word in ("bridge", "telegram", "all")):
-            action = "stop_all" if "all" in raw_text else "stop_telegram"
+        if raw_words & {"bridge", "telegram", "all"}:
+            action = "stop_all" if "all" in raw_words else "stop_telegram"
             await self._send_plain(
                 update.message,
                 "Stopping all Jarvis processes..." if action == "stop_all" else "Stopping Telegram Bridge...",

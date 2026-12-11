@@ -150,14 +150,18 @@ def trigger_n8n_automation(
         return f"Invalid n8n payload: {exc}"
 
     body["action"] = normalized_action
-    if to.strip():
-        body["to"] = to.strip()
-    if subject.strip():
-        body["subject"] = subject.strip()
-    if message.strip():
-        body["message"] = message.strip()
-    if query.strip():
-        body["query"] = query.strip()
+    clean_to = str(to or "").strip()
+    clean_subject = str(subject or "").strip()
+    clean_message = str(message or "").strip()
+    clean_query = str(query or "").strip()
+    if clean_to:
+        body["to"] = clean_to
+    if clean_subject:
+        body["subject"] = clean_subject
+    if clean_message:
+        body["message"] = clean_message
+    if clean_query:
+        body["query"] = clean_query
 
     # Validate required fields for built-in actions
     if normalized_action == "send_whatsapp":
@@ -171,8 +175,9 @@ def trigger_n8n_automation(
         if default_phone_id and not str(body.get("phone_number_id", "")).strip():
             body["phone_number_id"] = default_phone_id
     elif normalized_action in {"draft_gmail", "send_gmail"}:
-        if not str(body.get("to", "")).strip():
-            return "Please provide the recipient email address in 'to'."
+        email_to = str(body.get("to", "")).strip()
+        if not email_to or "@" not in email_to or "." not in email_to.split("@", 1)[-1]:
+            return "Please provide a valid recipient email address in 'to'."
         if not str(body.get("subject", "")).strip():
             return "Please provide an email subject."
         if not str(body.get("message", "")).strip():
@@ -240,12 +245,16 @@ def trigger_n8n_automation(
         except ValueError:
             req_timeout = DEFAULT_N8N_TIMEOUT_SECS
 
+    req_timeout = max(1.0, float(req_timeout))
+
     try:
         resp = requests.post(url, json=body, headers=headers, timeout=req_timeout)
     except requests.Timeout:
         return f"n8n timed out while running '{normalized_action}'. Please check your n8n workflow."
     except requests.RequestException as exc:
-        return f"Could not reach n8n for '{normalized_action}': {exc}"
+        from jarvis.core.redactor import redact_secrets
+
+        return f"Could not reach n8n for '{normalized_action}': {redact_secrets(str(exc))}"
 
     if resp.status_code == 401:
         return (
@@ -254,10 +263,13 @@ def trigger_n8n_automation(
         )
 
     data: dict[str, Any] = {}
+    parsed_json: Any = None
     try:
-        parsed = resp.json()
-        if isinstance(parsed, dict):
-            data = parsed
+        parsed_json = resp.json()
+        if isinstance(parsed_json, dict):
+            data = parsed_json
+        elif isinstance(parsed_json, list):
+            data = {"result": parsed_json}
     except ValueError:
         pass
 
@@ -273,6 +285,21 @@ def trigger_n8n_automation(
                 )
             raw_err = raw_text[:160]
         return f"n8n returned HTTP {resp.status_code} for '{normalized_action}': {raw_err}"
+
+    # Verify HTTP 2xx payload didn't return an application-level error or HTML auth page
+    raw_2xx_text = str(getattr(resp, "text", "") or "").strip()
+    if parsed_json is None and ("<!doctype html" in raw_2xx_text.lower() or "<html" in raw_2xx_text.lower()):
+        return (
+            f"n8n returned an unexpected HTML page for '{normalized_action}'. "
+            "Check that the webhook URL is reachable without a proxy login screen."
+        )
+    if (
+        data.get("ok") is False
+        or bool(data.get("error"))
+        or str(data.get("status", "")).strip().lower() in {"error", "failed"}
+    ):
+        err_detail = str(data.get("error") or data.get("message") or "workflow reported failure").strip()
+        return f"n8n reported an error for '{normalized_action}': {err_detail}"
 
     if normalized_action == "send_whatsapp":
         return f"Done. WhatsApp message sent to {body['to']} via n8n."

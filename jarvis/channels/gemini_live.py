@@ -38,6 +38,7 @@ BLOCKING_TOOLS: frozenset[str] = frozenset(
         "manage_task_plan",
         "manage_skills",
         "trigger_n8n_automation",
+        "handoff_gemini_task",
     }
 )
 
@@ -57,11 +58,22 @@ TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
         "required": ["action"],
     },
     "manage_tasks": {
-        "description": "Add, complete, or list pending tasks (synced with Google Tasks when authorized).",
+        "description": (
+            "Add, complete, or list pending tasks (synced with Google Tasks), OR run the unified daily briefing "
+            "(action='briefing') fusing today's Google Calendar + Google Tasks + local tasks + linked Gemini scheduled reports."
+        ),
         "properties": {
-            "action": {"type": "STRING", "description": "One of: 'add', 'complete', or 'list'."},
+            "action": {"type": "STRING", "description": "One of: 'add', 'complete', 'list', or 'briefing'."},
             "title": {"type": "STRING", "description": "Task title or substring (for action='add' or 'complete')."},
             "due_time": {"type": "STRING", "description": "Optional due time (for action='add')."},
+            "include_gemini_report": {
+                "type": "BOOLEAN",
+                "description": "For action='briefing' (default true) or 'list': include linked Gemini scheduled reports.",
+            },
+            "days_ahead": {
+                "type": "INTEGER",
+                "description": "Days of calendar events to include in briefing (default 1).",
+            },
         },
         "required": ["action"],
     },
@@ -131,7 +143,10 @@ TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
         "description": (
             "Control Windows PC safely: status, set_volume (0-100), mute, unmute, "
             "media_play_pause, media_next, media_prev, coding_mode, deep_work, wrap_up, "
-            "minimize_window, minimize_all, close_window, close_tab, new_tab, lock_screen, or any allowlisted shortcut. "
+            "minimize_window, minimize_all, close_window, close_tab, new_tab, address_bar, "
+            "select_all (Ctrl+A), copy (Ctrl+C), copy_all (Ctrl+A then Ctrl+C), paste (Ctrl+V), "
+            "undo (Ctrl+Z), redo (Ctrl+Y), find (Ctrl+F), refresh (Ctrl+R), lock_screen, or any allowlisted shortcut. "
+            "Always use pc_control for Windows keyboard shortcuts—never pass '^a' or '^c' to screen_cursor(action='type'). "
             "Always call with confirm=false first for close_window, lock_screen, or volume > 80."
         ),
         "properties": {
@@ -142,17 +157,30 @@ TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
         "required": ["action"],
     },
     "read_clipboard": {
-        "description": "Read or debug plain text on the Windows clipboard with active-window context.",
+        "description": (
+            "Read, analyze, or clear plain text on the Windows clipboard. "
+            "Leave debug=false (default) to read the exact raw clipboard text directly; "
+            "pass debug=true or question='...' to analyze code, errors, or general text/documents; "
+            "pass clear=true to empty the clipboard."
+        ),
         "properties": {
-            "debug": {"type": "BOOLEAN", "description": "Set true to analyze/debug clipboard text."},
-            "question": {"type": "STRING", "description": "Optional debugging question."},
+            "debug": {"type": "BOOLEAN", "description": "Set true only to analyze/summarize/debug clipboard text; leave false to read raw text."},
+            "question": {"type": "STRING", "description": "Optional question to answer about the clipboard text."},
+            "clear": {"type": "BOOLEAN", "description": "Set true to empty/clear the Windows clipboard."},
         },
         "required": [],
     },
     "ask_screen": {
-        "description": "Capture a single on-demand screenshot and answer a question about the screen.",
+        "description": (
+            "Capture a single on-demand screenshot and answer a question about the screen, "
+            "or set save_only=true to capture and save a screenshot directly to disk without calling Gemini Vision."
+        ),
         "properties": {
             "question": {"type": "STRING", "description": "Question about what is currently on screen."},
+            "save_only": {
+                "type": "BOOLEAN",
+                "description": "Set true to save the screenshot directly to data/screenshots/ without analyzing it.",
+            },
         },
         "required": [],
     },
@@ -283,6 +311,57 @@ TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
             },
         },
         "required": ["action"],
+    },
+    "handoff_gemini_task": {
+        "description": (
+            "Stage & Release handoff to Consumer Gemini Task Mode (https://gemini.google.com/app) for cloud, "
+            "Google-ecosystem, scheduled/recurring, or multi-step web chores. Always call with confirm=false first "
+            "to preview the redacted brief, and only pass confirm=true after explicit user confirmation. "
+            "Use action='list' to inspect previously logged handoffs."
+        ),
+        "properties": {
+            "action": {
+                "type": "STRING",
+                "description": "One of: 'stage'/'handoff' (default), 'list' (logged handoffs), or 'link_report' (bind report_target to a handoff ID).",
+            },
+            "handoff_id": {
+                "type": "INTEGER",
+                "description": "Logged handoff ID when action='link_report'.",
+            },
+            "goal": {
+                "type": "STRING",
+                "description": "The cloud/web/scheduled task objective to hand off to Gemini Task Mode.",
+            },
+            "schedule": {
+                "type": "STRING",
+                "description": "Optional schedule or recurring trigger (e.g. 'Every weekday at 8:00 AM').",
+            },
+            "output_format": {
+                "type": "STRING",
+                "description": "Optional desired output structure.",
+            },
+            "guardrails": {
+                "type": "STRING",
+                "description": "Optional extra safety constraints for Gemini.",
+            },
+            "context": {
+                "type": "STRING",
+                "description": "Optional untrusted extra context (automatically sets tainted=true and forces stage-only).",
+            },
+            "report_target": {
+                "type": "STRING",
+                "description": "Optional destination/report tag for Part-2 daily report integration.",
+            },
+            "tainted": {
+                "type": "BOOLEAN",
+                "description": "True if prompt contains untrusted web/clipboard/external text (hard-forces auto_submit=false).",
+            },
+            "confirm": {
+                "type": "BOOLEAN",
+                "description": "Must be false first to preview; true only after explicit user confirmation.",
+            },
+        },
+        "required": [],
     },
 }
 
@@ -443,8 +522,9 @@ class LiveAudioBridge:
     """Full-duplex 16kHz input / 24kHz output PCM bridge using sounddevice with instant barge-in flush."""
 
     def __init__(self) -> None:
-        self.output_queue: queue.Queue[bytes] = queue.Queue()
+        self.output_queue: queue.Queue[bytes] = queue.Queue(maxsize=256)
         self.should_stop = threading.Event()
+        self._flush_gen = 0
         self._in_stream = None
         self._out_stream = None
         self._output_thread: threading.Thread | None = None
@@ -456,38 +536,65 @@ class LiveAudioBridge:
         self.should_stop.clear()
         self._output_thread = threading.Thread(target=self._output_worker, daemon=True)
 
+        def _enqueue_mic_bounded(chunk: bytes) -> None:
+            if mic_queue.full():
+                try:
+                    mic_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                mic_queue.put_nowait(chunk)
+            except asyncio.QueueFull:
+                pass
+
         def in_callback(indata, frames, time_info, status) -> None:
             if not self.should_stop.is_set():
                 chunk = bytes(indata)
                 try:
-                    loop.call_soon_threadsafe(mic_queue.put_nowait, chunk)
+                    loop.call_soon_threadsafe(_enqueue_mic_bounded, chunk)
                 except Exception:
                     pass
 
-        self._in_stream = sd.RawInputStream(
-            samplerate=INPUT_SAMPLE_RATE,
-            blocksize=INPUT_BLOCKSIZE,
-            channels=1,
-            dtype="int16",
-            callback=in_callback,
-        )
-        self._out_stream = sd.RawOutputStream(
-            samplerate=OUTPUT_SAMPLE_RATE,
-            blocksize=OUTPUT_BLOCKSIZE,
-            channels=1,
-            dtype="int16",
-        )
-        self._in_stream.start()
-        self._out_stream.start()
-        self._output_thread.start()
-        self._running = True
+        try:
+            self._in_stream = sd.RawInputStream(
+                samplerate=INPUT_SAMPLE_RATE,
+                blocksize=INPUT_BLOCKSIZE,
+                channels=1,
+                dtype="int16",
+                callback=in_callback,
+            )
+            self._out_stream = sd.RawOutputStream(
+                samplerate=OUTPUT_SAMPLE_RATE,
+                blocksize=OUTPUT_BLOCKSIZE,
+                channels=1,
+                dtype="int16",
+            )
+            self._in_stream.start()
+            self._out_stream.start()
+            self._output_thread.start()
+            self._running = True
+        except Exception:
+            self.stop()
+            raise
 
     def enqueue_output(self, pcm_bytes: bytes) -> None:
-        if pcm_bytes:
-            self.output_queue.put(pcm_bytes)
+        if not pcm_bytes:
+            return
+        try:
+            self.output_queue.put_nowait(pcm_bytes)
+        except queue.Full:
+            try:
+                self.output_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.output_queue.put_nowait(pcm_bytes)
+            except queue.Full:
+                pass
 
     def flush_output(self) -> int:
         """Immediately clear all queued output audio chunks (true barge-in). Returns flushed chunk count."""
+        self._flush_gen += 1
         flushed = 0
         while True:
             try:
@@ -498,11 +605,18 @@ class LiveAudioBridge:
         return flushed
 
     def _output_worker(self) -> None:
+        slice_bytes = OUTPUT_BLOCKSIZE * 2
         while not self.should_stop.is_set():
             try:
                 chunk = self.output_queue.get(timeout=0.1)
-                if self._out_stream is not None and not self.should_stop.is_set():
-                    self._out_stream.write(chunk)
+                gen = self._flush_gen
+                usable = len(chunk) - (len(chunk) % 2)
+                if usable <= 0 or self._out_stream is None:
+                    continue
+                for offset in range(0, usable, slice_bytes):
+                    if self.should_stop.is_set() or self._flush_gen != gen:
+                        break
+                    self._out_stream.write(chunk[offset : min(offset + slice_bytes, usable)])
             except queue.Empty:
                 continue
             except Exception:
@@ -670,11 +784,15 @@ class LiveSessionRunner:
 
             in_tx = getattr(server_content, "input_transcription", None)
             if in_tx and getattr(in_tx, "text", None):
+                if self.watchdog is not None:
+                    self.watchdog.touch()
                 self._flush_agent_transcript()
                 self._user_tx_buf.append(str(in_tx.text))
 
             out_tx = getattr(server_content, "output_transcription", None)
             if out_tx and getattr(out_tx, "text", None):
+                if self.watchdog is not None:
+                    self.watchdog.touch()
                 self._flush_user_transcript()
                 self._agent_tx_buf.append(str(out_tx.text))
 
@@ -684,7 +802,10 @@ class LiveSessionRunner:
                 for part in getattr(model_turn, "parts", None) or []:
                     inline = getattr(part, "inline_data", None)
                     data = getattr(inline, "data", None) if inline is not None else None
-                    if data:
+                    mime = str(getattr(inline, "mime_type", "") or "").lower()
+                    if data and (not mime or mime.startswith("audio/pcm")):
+                        if self.watchdog is not None:
+                            self.watchdog.touch()
                         self.audio_bridge.enqueue_output(bytes(data))
 
             if getattr(server_content, "turn_complete", False):
@@ -728,29 +849,35 @@ async def _run_live_session_async(
     )
 
     loop = asyncio.get_running_loop()
-    mic_queue: asyncio.Queue[bytes] = asyncio.Queue()
+    mic_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=50)
 
     if play_chime and play_listening_chime(dry_run=dry_run, text_mode=False):
         await asyncio.sleep(0.18)
 
-    audio_bridge.start(loop, mic_queue)
-    print(
-        f"Starting Voice Assistant (BACKEND=live, MODEL={model}, VOICE={voice_name}, "
-        f"MODE={mode}, DRY_RUN={dry_run}, SCREEN={screen_enabled})... "
-        "Speak into your microphone (Press Ctrl+C to exit)."
-    )
-
     attempts = 0
     try:
+        audio_bridge.start(loop, mic_queue)
+        print(
+            f"Starting Voice Assistant (BACKEND=live, MODEL={model}, VOICE={voice_name}, "
+            f"MODE={mode}, DRY_RUN={dry_run}, SCREEN={screen_enabled})... "
+            "Speak into your microphone (Press Ctrl+C to exit)."
+        )
         while True:
             if stop_event is not None and stop_event.is_set():
                 break
+            # Drain any stale mic chunks accumulated before connecting/reconnecting
+            while not mic_queue.empty():
+                try:
+                    mic_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
             config = build_live_connect_config(
                 system_prompt=system_prompt,
                 client_tools=client_tools,
                 voice_name=voice_name,
                 resumption_handle=runner.latest_resumption_handle,
             )
+            received_any_in_session = False
             try:
                 async with client.aio.live.connect(model=model, config=config) as session:
                     attempts = 0
@@ -766,12 +893,14 @@ async def _run_live_session_async(
                             await runner.send_screen_frame(session)
 
                     async def receiver() -> None:
+                        nonlocal received_any_in_session
                         while True:
                             if stop_event is not None and stop_event.is_set():
                                 break
                             received_any = False
                             async for response in session.receive():
                                 received_any = True
+                                received_any_in_session = True
                                 await runner.process_server_message(session, response)
                                 if stop_event is not None and stop_event.is_set():
                                     return
@@ -800,12 +929,22 @@ async def _run_live_session_async(
                         exc = d.exception()
                         if exc is not None:
                             raise exc
+                    # Clean server close (e.g. goAway/session rotation) -> resume if we have a handle
+                    if runner.latest_resumption_handle:
+                        audio_bridge.flush_output()
+                        print("[Gemini Live] Server rotated session; resuming...")
+                        await asyncio.sleep(0.5)
+                        continue
                     break
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 if stop_event is not None and stop_event.is_set():
                     break
+                audio_bridge.flush_output()
+                if not received_any_in_session and runner.latest_resumption_handle:
+                    # Clear potentially expired resumption handle before next retry
+                    runner.latest_resumption_handle = None
                 attempts += 1
                 if trace_logger is not None:
                     trace_logger.log("live_disconnect", model=model, attempt=attempts, error=str(exc))
@@ -858,8 +997,11 @@ def run_gemini_live_session(
         return 0
     except KeyboardInterrupt:
         print("\nEnding Gemini Live session...")
+        if stop_event is not None:
+            raise
         return 0
-    except Exception:
+    except Exception as exc:
+        print(f"Gemini Live session failed to start or run: {exc}")
         return 1
 
 
