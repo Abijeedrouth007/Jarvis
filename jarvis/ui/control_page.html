@@ -4,146 +4,611 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="jarvis-token" content="__JARVIS_TOKEN__" />
-  <title>J.A.R.V.I.S. Control Panel</title>
+  <title>J.A.R.V.I.S. — Holographic HUD</title>
   <style>
     :root {
-      --bg: #070b14;
-      --surface: #0f172a;
-      --surface-2: #162036;
-      --border: rgba(56, 189, 248, 0.18);
-      --border-strong: rgba(56, 189, 248, 0.45);
-      --text: #e2e8f0;
-      --muted: #94a3b8;
-      --cyan: #38bdf8;
-      --cyan-glow: rgba(56, 189, 248, 0.25);
+      --bg-deep: #020612;
+      --bg-mid: #061226;
+      --glass-bg: rgba(8, 19, 40, 0.52);
+      --glass-bg-strong: rgba(8, 18, 38, 0.72);
+      --glass-card: rgba(10, 22, 46, 0.56);
+      --glass-border: rgba(56, 189, 248, 0.24);
+      --glass-border-hi: rgba(0, 229, 255, 0.55);
+      --glass-highlight: rgba(186, 230, 253, 0.14);
+      --text: #e6f4ff;
+      --muted: #84a5c7;
+      --cyan: #00e5ff;
+      --cyan-soft: #38bdf8;
+      --blue-core: #1d4ed8;
+      --blue-deep: #0a1f44;
       --green: #22c55e;
-      --amber: #f59e0b;
-      --red: #ef4444;
-      --radius: 14px;
+      --red: #f87171;
+      --radius-hud: 20px;
+      --radius-card: 16px;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
 
-    body {
-      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-      background: radial-gradient(circle at top center, #0d1b33 0%, var(--bg) 60%);
-      color: var(--text);
+    html, body {
       min-height: 100vh;
-      padding: 20px 18px 28px;
+      background-color: var(--bg-deep);
+      color: var(--text);
+      font-family: "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      position: relative;
+      overflow-x: hidden;
+      background:
+        radial-gradient(ellipse 75% 55% at 50% 14%, rgba(0, 180, 255, 0.18) 0%, rgba(14, 42, 95, 0.22) 38%, transparent 72%),
+        radial-gradient(ellipse 60% 50% at 15% 80%, rgba(12, 52, 118, 0.28) 0%, transparent 65%),
+        radial-gradient(ellipse 55% 45% at 88% 72%, rgba(0, 212, 255, 0.12) 0%, transparent 65%),
+        linear-gradient(165deg, #040b1d 0%, #020612 52%, #050f24 100%);
+      padding: 20px 16px 32px;
       display: flex;
       justify-content: center;
     }
 
+    /* Subtle sci-fi grid backdrop */
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background-image:
+        linear-gradient(rgba(56, 189, 248, 0.035) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(56, 189, 248, 0.035) 1px, transparent 1px);
+      background-size: 38px 38px;
+      mask-image: radial-gradient(circle at 50% 25%, rgba(0,0,0,0.85), transparent 78%);
+      z-index: 0;
+    }
+
     .shell {
+      position: relative;
+      z-index: 1;
       width: 100%;
-      max-width: 480px;
+      max-width: 500px;
       display: flex;
       flex-direction: column;
       gap: 14px;
     }
 
-    /* Header & Core Orb */
-    .header {
-      background: linear-gradient(145deg, rgba(15, 23, 42, 0.92), rgba(22, 32, 54, 0.85));
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 18px;
+    /* =====================================================================
+       3D GLOWING ORB HUD HERO (Matches Futuristic Glassmorphism HUD Design)
+       ===================================================================== */
+    .hud-stage {
+      position: relative;
+      padding-top: 12px;
       display: flex;
+      flex-direction: column;
       align-items: center;
-      gap: 16px;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
     }
 
-    .orb {
-      width: 54px;
-      height: 54px;
-      border-radius: 50%;
-      flex-shrink: 0;
+    /* Orb + Reticle Layer floating above/overlapping the glass card */
+    .orb-viewport {
+      position: relative;
+      width: 310px;
+      height: 310px;
+      margin-bottom: -148px;
+      z-index: 3;
       display: grid;
       place-items: center;
-      background: radial-gradient(circle, rgba(56, 189, 248, 0.28), rgba(15, 23, 42, 0.9));
-      border: 2px solid var(--muted);
-      transition: all 0.25s ease;
+      pointer-events: auto;
     }
 
-    .orb::after {
-      content: "";
-      width: 18px;
-      height: 18px;
+    #orbCanvas {
+      width: 310px;
+      height: 310px;
+      display: block;
+      cursor: pointer;
+    }
+
+    /* Accessible / test-compatible #orb state element */
+    .orb-state-anchor {
+      position: absolute;
+      width: 120px;
+      height: 120px;
       border-radius: 50%;
-      background: var(--muted);
-      transition: all 0.25s ease;
+      pointer-events: none;
+      opacity: 0;
     }
 
-    .orb.active {
+    /* Telemetry callout labels flanking the reticle */
+    .hud-telemetry {
+      position: absolute;
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 0.62rem;
+      letter-spacing: 0.11em;
+      text-transform: uppercase;
+      color: rgba(186, 230, 253, 0.78);
+      text-shadow: 0 0 10px rgba(0, 229, 255, 0.35);
+      pointer-events: none;
+      white-space: nowrap;
+      z-index: 4;
+    }
+    .hud-telemetry.top-right {
+      top: 32px;
+      right: -86px;
+      text-align: left;
+    }
+    .hud-telemetry.bottom-right {
+      bottom: 40px;
+      right: -96px;
+      text-align: left;
+    }
+    .hud-telemetry .accent {
+      color: var(--cyan);
+      font-weight: 600;
+    }
+
+    @media (max-width: 500px) {
+      .hud-telemetry.top-right { right: -12px; top: 14px; font-size: 0.56rem; }
+      .hud-telemetry.bottom-right { right: -12px; bottom: 26px; font-size: 0.56rem; }
+    }
+
+    /* Glassmorphism HUD Panel */
+    .hud-glass-panel {
+      position: relative;
+      width: 100%;
+      padding: 158px 18px 16px;
+      border-radius: var(--radius-hud);
+      background:
+        linear-gradient(155deg, rgba(14, 34, 68, 0.58) 0%, rgba(7, 17, 37, 0.66) 55%, rgba(4, 12, 28, 0.74) 100%);
+      border: 1px solid var(--glass-border);
+      backdrop-filter: blur(22px) saturate(145%);
+      -webkit-backdrop-filter: blur(22px) saturate(145%);
+      box-shadow:
+        0 24px 60px rgba(0, 0, 0, 0.58),
+        0 0 42px rgba(0, 195, 255, 0.08),
+        inset 0 1px 0 var(--glass-highlight),
+        inset 0 0 28px rgba(0, 229, 255, 0.04);
+      z-index: 2;
+      transition: border-color 0.35s ease, box-shadow 0.35s ease;
+    }
+
+    .hud-stage[data-orb-state="listening"] .hud-glass-panel {
+      border-color: rgba(0, 229, 255, 0.42);
+      box-shadow:
+        0 24px 64px rgba(0, 0, 0, 0.6),
+        0 0 48px rgba(0, 229, 255, 0.18),
+        inset 0 1px 0 rgba(186, 230, 253, 0.22),
+        inset 0 0 34px rgba(0, 229, 255, 0.08);
+    }
+
+    .hud-stage[data-orb-state="standby"] .hud-glass-panel {
+      border-color: rgba(56, 189, 248, 0.32);
+      box-shadow:
+        0 24px 60px rgba(0, 0, 0, 0.58),
+        0 0 30px rgba(29, 78, 216, 0.16),
+        inset 0 1px 0 rgba(147, 197, 253, 0.16);
+    }
+
+    .hud-stage[data-orb-state="thinking"] .hud-glass-panel {
+      border-color: rgba(129, 140, 248, 0.52);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6), 0 0 46px rgba(99, 102, 241, 0.24);
+    }
+    .hud-stage[data-orb-state="tool_running"] .hud-glass-panel {
+      border-color: rgba(56, 189, 248, 0.68);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6), 0 0 52px rgba(14, 165, 233, 0.3);
+    }
+    .hud-stage[data-orb-state="speaking"] .hud-glass-panel {
+      border-color: rgba(34, 211, 238, 0.62);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6), 0 0 50px rgba(34, 211, 238, 0.28);
+    }
+    .hud-stage[data-orb-state="error"] .hud-glass-panel {
+      border-color: rgba(248, 113, 113, 0.58);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6), 0 0 42px rgba(239, 68, 68, 0.24);
+    }
+
+    /* Corner HUD Reticle Brackets */
+    .corner {
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      pointer-events: none;
+      opacity: 0.72;
+      transition: opacity 0.3s ease, border-color 0.3s ease;
+    }
+    .corner.tl { top: -6px; left: -6px; border-top: 2px solid var(--cyan-soft); border-left: 2px solid var(--cyan-soft); border-radius: 3px 0 0 0; }
+    .corner.tr { top: -6px; right: -6px; border-top: 2px solid var(--cyan-soft); border-right: 2px solid var(--cyan-soft); border-radius: 0 3px 0 0; }
+    .corner.bl { bottom: -6px; left: -6px; border-bottom: 2px solid var(--cyan-soft); border-left: 2px solid var(--cyan-soft); border-radius: 0 0 0 3px; }
+    .corner.br { bottom: -6px; right: -6px; border-bottom: 2px solid var(--cyan-soft); border-right: 2px solid var(--cyan-soft); border-radius: 0 0 3px 0; }
+
+    .hud-stage[data-orb-state="listening"] .corner {
+      opacity: 1;
       border-color: var(--cyan);
-      box-shadow: 0 0 22px var(--cyan-glow), inset 0 0 12px var(--cyan-glow);
-      animation: pulse 2s infinite ease-in-out;
+      filter: drop-shadow(0 0 5px rgba(0, 229, 255, 0.7));
     }
 
-    .orb.active::after {
-      background: var(--cyan);
-      box-shadow: 0 0 12px var(--cyan);
+    /* Top-left & Top-right HUD quick chips inside glass card */
+    .hud-top-bar {
+      position: absolute;
+      top: 14px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      z-index: 4;
     }
 
-    .orb.standby {
-      border-color: var(--amber);
-      box-shadow: 0 0 16px rgba(245, 158, 11, 0.25);
-    }
-
-    .orb.standby::after {
-      background: var(--amber);
-    }
-
-    @keyframes pulse {
-      0%, 100% { transform: scale(1); }
-      50% { transform: scale(1.05); }
-    }
-
-    .title-block { flex: 1; min-width: 0; }
-    .title-block h1 {
-      font-size: 1.15rem;
-      letter-spacing: 0.14em;
+    .hud-brand-tag {
+      font-size: 0.68rem;
+      letter-spacing: 0.2em;
       font-weight: 700;
-      color: #f8fafc;
-    }
-    .status-line {
-      margin-top: 4px;
-      font-size: 0.86rem;
-      color: var(--muted);
+      color: rgba(186, 230, 253, 0.72);
       display: flex;
       align-items: center;
+      gap: 6px;
+    }
+    .hud-brand-tag .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--cyan);
+      box-shadow: 0 0 8px var(--cyan);
+    }
+
+    .hud-icon-btn {
+      width: 34px;
+      height: 34px;
+      padding: 0;
+      border-radius: 10px;
+      background: rgba(12, 28, 56, 0.62);
+      border: 1px solid rgba(56, 189, 248, 0.24);
+      color: #bae6fd;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .hud-icon-btn:hover:not(:disabled) {
+      background: rgba(0, 229, 255, 0.16);
+      border-color: rgba(0, 229, 255, 0.55);
+      color: #ffffff;
+      box-shadow: 0 0 14px rgba(0, 229, 255, 0.25);
+      transform: translateY(-1px);
+    }
+    .hud-icon-btn.active {
+      background: rgba(0, 229, 255, 0.2);
+      border-color: var(--cyan);
+      color: #ffffff;
+      box-shadow: 0 0 16px rgba(0, 229, 255, 0.35);
+    }
+    .hud-icon-btn.danger-icon:hover:not(:disabled) {
+      background: rgba(248, 113, 113, 0.2);
+      border-color: rgba(248, 113, 113, 0.6);
+      color: #fecaca;
+      box-shadow: 0 0 14px rgba(248, 113, 113, 0.25);
+    }
+    .hud-icon-btn svg {
+      width: 16px;
+      height: 16px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    /* Center Status Pill overlapping horizontal hairline */
+    .hud-pill-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 4px 0 14px;
+    }
+    .hud-pill-row::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 50%;
+      height: 1px;
+      background: linear-gradient(
+        90deg,
+        transparent 0%,
+        rgba(56, 189, 248, 0.35) 20%,
+        rgba(0, 229, 255, 0.65) 50%,
+        rgba(56, 189, 248, 0.35) 80%,
+        transparent 100%
+      );
+      z-index: 0;
+    }
+
+    .status-pill-main {
+      position: relative;
+      z-index: 1;
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 18px 8px 14px;
+      border-radius: 999px;
+      background: linear-gradient(135deg, rgba(12, 32, 66, 0.92), rgba(7, 20, 44, 0.95));
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      box-shadow:
+        0 6px 24px rgba(0, 0, 0, 0.45),
+        0 0 20px rgba(0, 229, 255, 0.16),
+        inset 0 1px 0 rgba(186, 230, 253, 0.22);
+      transition: border-color 0.3s ease, box-shadow 0.3s ease;
+    }
+
+    .hud-stage[data-orb-state="listening"] .status-pill-main {
+      border-color: rgba(0, 229, 255, 0.8);
+      box-shadow:
+        0 6px 26px rgba(0, 0, 0, 0.45),
+        0 0 28px rgba(0, 229, 255, 0.34),
+        inset 0 1px 0 rgba(224, 247, 255, 0.32);
+    }
+
+    .hud-stage[data-orb-state="standby"] .status-pill-main {
+      border-color: rgba(56, 189, 248, 0.55);
+      box-shadow:
+        0 6px 24px rgba(0, 0, 0, 0.45),
+        0 0 16px rgba(29, 78, 216, 0.28);
+    }
+
+    .status-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #475569;
+      transition: all 0.3s ease;
+      flex-shrink: 0;
+    }
+    .hud-stage[data-orb-state="listening"] .status-dot {
+      background: var(--cyan);
+      box-shadow: 0 0 12px var(--cyan), 0 0 22px rgba(0, 229, 255, 0.7);
+      animation: dotPulse 1.5s infinite ease-in-out;
+    }
+    .hud-stage[data-orb-state="standby"] .status-dot {
+      background: #38bdf8;
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.75);
+      animation: none;
+    }
+    .hud-stage[data-orb-state="thinking"] .status-dot {
+      background: #818cf8;
+      box-shadow: 0 0 14px #818cf8;
+      animation: dotPulse 1.0s infinite ease-in-out;
+    }
+    .hud-stage[data-orb-state="tool_running"] .status-dot {
+      background: #00e5ff;
+      box-shadow: 0 0 16px #00e5ff;
+      animation: dotPulse 0.65s infinite ease-in-out;
+    }
+    .hud-stage[data-orb-state="speaking"] .status-dot {
+      background: #22d3ee;
+      box-shadow: 0 0 14px #22d3ee;
+      animation: dotPulse 0.85s infinite ease-in-out;
+    }
+    .hud-stage[data-orb-state="error"] .status-dot {
+      background: #f87171;
+      box-shadow: 0 0 14px #f87171;
+      animation: dotPulse 0.8s infinite ease-in-out;
+    }
+
+    @keyframes dotPulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.28); opacity: 0.75; }
+    }
+
+    .pill-text {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.15;
+    }
+    .pill-title {
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: #f0f9ff;
+    }
+    .pill-sub {
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 0.66rem;
+      letter-spacing: 0.12em;
+      color: var(--cyan-soft);
+      text-transform: uppercase;
+      margin-top: 2px;
+    }
+
+    /* Mini animated equalizer bars inside the status pill */
+    .mini-eq {
+      display: flex;
+      align-items: center;
+      gap: 2.5px;
+      height: 18px;
+      padding-left: 4px;
+    }
+    .mini-eq span {
+      width: 2.5px;
+      height: 5px;
+      border-radius: 99px;
+      background: linear-gradient(180deg, #e0f7ff 0%, var(--cyan) 55%, var(--blue-core) 100%);
+      opacity: 0.45;
+      transition: height 0.25s ease, opacity 0.25s ease;
+    }
+    .hud-stage[data-orb-state="standby"] .mini-eq span {
+      opacity: 0.75;
+      height: 6px;
+    }
+    .hud-stage[data-orb-state="standby"] .mini-eq span:nth-child(3) { height: 10px; }
+    .hud-stage[data-orb-state="standby"] .mini-eq span:nth-child(4) { height: 8px; }
+    .hud-stage[data-orb-state="listening"] .mini-eq span,
+    .hud-stage[data-orb-state="speaking"] .mini-eq span,
+    .hud-stage[data-orb-state="tool_running"] .mini-eq span {
+      opacity: 1;
+      animation: eqBounce 0.9s infinite ease-in-out alternate;
+    }
+    .hud-stage[data-orb-state="listening"] .mini-eq span:nth-child(1) { animation-delay: 0.05s; }
+    .hud-stage[data-orb-state="listening"] .mini-eq span:nth-child(2) { animation-delay: 0.2s; }
+    .hud-stage[data-orb-state="listening"] .mini-eq span:nth-child(3) { animation-delay: 0.35s; }
+    .hud-stage[data-orb-state="listening"] .mini-eq span:nth-child(4) { animation-delay: 0.15s; }
+    .hud-stage[data-orb-state="listening"] .mini-eq span:nth-child(5) { animation-delay: 0.4s; }
+    .hud-stage[data-orb-state="listening"] .mini-eq span:nth-child(6) { animation-delay: 0.1s; }
+
+    @keyframes eqBounce {
+      0% { height: 4px; }
+      50% { height: 17px; }
+      100% { height: 7px; }
+    }
+
+    /* Bottom HUD Control Bar + Live Horizontal Waveform */
+    .hud-bottom-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .hud-btn-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .wave-strip {
+      flex: 1;
+      height: 36px;
+      min-width: 110px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-left: 1px solid rgba(56, 189, 248, 0.16);
+      border-right: 1px solid rgba(56, 189, 248, 0.16);
+      padding: 0 8px;
+    }
+
+    #waveCanvas {
+      width: 100%;
+      height: 32px;
+      display: block;
+    }
+
+    /* Secondary Status & State Preview Row */
+    .hud-meta-row {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid rgba(56, 189, 248, 0.12);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
       gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .badge-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
       flex-wrap: wrap;
     }
 
     .pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      font-size: 0.75rem;
+      gap: 5px;
+      font-size: 0.7rem;
       font-weight: 600;
       padding: 3px 9px;
       border-radius: 999px;
-      background: rgba(148, 163, 184, 0.14);
+      background: rgba(148, 163, 184, 0.12);
+      border: 1px solid rgba(148, 163, 184, 0.16);
       color: var(--muted);
     }
-    .pill.online { background: rgba(34, 197, 94, 0.16); color: #86efac; }
-    .pill.active { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
-    .pill.warn { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .pill.online {
+      background: rgba(34, 197, 94, 0.14);
+      border-color: rgba(34, 197, 94, 0.35);
+      color: #86efac;
+    }
+    .pill.active {
+      background: rgba(0, 229, 255, 0.14);
+      border-color: rgba(0, 229, 255, 0.42);
+      color: #a5f3fc;
+    }
+    .pill.warn {
+      background: rgba(29, 78, 216, 0.24);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #93c5fd;
+    }
 
-    /* Cards */
+    /* Interactive Orb Mode Preview Selector (when not overridden or for live demo) */
+    .state-sim {
+      display: inline-flex;
+      align-items: center;
+      background: rgba(3, 10, 24, 0.65);
+      border: 1px solid rgba(56, 189, 248, 0.2);
+      border-radius: 999px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .state-sim button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.65rem;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      padding: 3px 8px;
+      border-radius: 999px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      flex-direction: row;
+    }
+    .state-sim button:hover {
+      color: #e0f2fe;
+      background: rgba(56, 189, 248, 0.12);
+      transform: none;
+    }
+    .state-sim button.selected {
+      background: linear-gradient(135deg, rgba(0, 229, 255, 0.28), rgba(29, 78, 216, 0.35));
+      color: #f0f9ff;
+      box-shadow: 0 0 10px rgba(0, 229, 255, 0.25);
+    }
+
+    /* Toast */
+    .toast {
+      min-height: 20px;
+      font-size: 0.8rem;
+      color: #7dd3fc;
+      padding: 0 6px;
+      text-align: center;
+    }
+    .toast.error { color: #fca5a5; }
+
+    /* =====================================================================
+       GLASSMORPHISM CONTROL DECK (Collapsible for Compact HUD Mode)
+       ===================================================================== */
+    .control-deck {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: opacity 0.25s ease, transform 0.25s ease;
+    }
+    .control-deck.collapsed {
+      display: none;
+    }
+
     .card {
-      background: rgba(15, 23, 42, 0.9);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
+      background: var(--glass-card);
+      border: 1px solid var(--glass-border);
+      border-radius: var(--radius-card);
       padding: 15px;
+      backdrop-filter: blur(18px) saturate(135%);
+      -webkit-backdrop-filter: blur(18px) saturate(135%);
+      box-shadow:
+        0 12px 32px rgba(0, 0, 0, 0.36),
+        inset 0 1px 0 rgba(186, 230, 253, 0.08);
     }
 
     .card-title {
-      font-size: 0.74rem;
+      font-size: 0.72rem;
       text-transform: uppercase;
-      letter-spacing: 0.12em;
+      letter-spacing: 0.14em;
       color: var(--muted);
       margin-bottom: 12px;
       display: flex;
@@ -151,54 +616,55 @@
       align-items: center;
     }
 
-    /* Action Buttons */
     .btn-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 10px;
     }
 
-    button {
+    button.ctrl-btn, .inline-btn, .seg-btn {
       font-family: inherit;
       cursor: pointer;
-      border: 1px solid var(--border);
-      border-radius: 11px;
-      background: var(--surface-2);
+      border: 1px solid var(--glass-border);
+      border-radius: 12px;
+      background: rgba(12, 26, 54, 0.65);
       color: var(--text);
-      padding: 13px 12px;
-      font-size: 0.9rem;
+      padding: 12px 12px;
+      font-size: 0.88rem;
       font-weight: 600;
       display: flex;
       flex-direction: column;
       align-items: flex-start;
       gap: 3px;
-      transition: transform 0.12s ease, border-color 0.2s ease, background 0.2s ease;
+      transition: transform 0.14s ease, border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
     }
 
-    button:hover:not(:disabled) {
-      border-color: var(--border-strong);
-      background: #1d2b47;
+    button.ctrl-btn:hover:not(:disabled),
+    .inline-btn:hover:not(:disabled) {
+      border-color: var(--glass-border-hi);
+      background: rgba(16, 38, 76, 0.78);
+      box-shadow: 0 0 16px rgba(0, 229, 255, 0.14);
       transform: translateY(-1px);
     }
 
     button:active:not(:disabled) { transform: translateY(0); }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button:disabled { opacity: 0.42; cursor: not-allowed; }
 
     button .sub {
-      font-size: 0.74rem;
+      font-size: 0.72rem;
       font-weight: 400;
       color: var(--muted);
     }
 
     button.primary {
-      background: linear-gradient(135deg, rgba(14, 165, 233, 0.28), rgba(56, 189, 248, 0.12));
-      border-color: rgba(56, 189, 248, 0.48);
+      background: linear-gradient(135deg, rgba(0, 229, 255, 0.2), rgba(29, 78, 216, 0.24));
+      border-color: rgba(0, 229, 255, 0.48);
     }
 
     button.running {
-      border-color: var(--green);
-      box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.35);
-      background: rgba(34, 197, 94, 0.14);
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.35), 0 0 18px rgba(0, 229, 255, 0.18);
+      background: rgba(0, 229, 255, 0.14);
     }
 
     button.danger {
@@ -209,6 +675,7 @@
     button.danger:hover:not(:disabled) {
       background: rgba(239, 68, 68, 0.22);
       border-color: rgba(239, 68, 68, 0.6);
+      box-shadow: 0 0 14px rgba(239, 68, 68, 0.18);
     }
 
     .row-between {
@@ -222,15 +689,15 @@
       flex-direction: row;
       align-items: center;
       justify-content: center;
-      padding: 9px 14px;
-      font-size: 0.84rem;
+      padding: 8px 14px;
+      font-size: 0.82rem;
     }
 
     /* Segmented Controls */
     .seg-group {
       display: flex;
-      background: rgba(7, 11, 20, 0.7);
-      border: 1px solid var(--border);
+      background: rgba(4, 10, 24, 0.72);
+      border: 1px solid var(--glass-border);
       border-radius: 10px;
       padding: 3px;
       gap: 4px;
@@ -242,7 +709,7 @@
       justify-content: center;
       align-items: center;
       padding: 7px 10px;
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       border: none;
       background: transparent;
       color: var(--muted);
@@ -250,8 +717,9 @@
     }
 
     .seg-btn.selected {
-      background: rgba(56, 189, 248, 0.2);
-      color: #e0f2fe;
+      background: linear-gradient(135deg, rgba(0, 229, 255, 0.24), rgba(29, 78, 216, 0.28));
+      color: #e0f7ff;
+      box-shadow: 0 0 10px rgba(0, 229, 255, 0.18);
     }
 
     .settings-grid {
@@ -265,35 +733,26 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      font-size: 0.84rem;
+      font-size: 0.82rem;
       color: var(--muted);
     }
 
-    /* Toast */
-    .toast {
-      min-height: 22px;
-      font-size: 0.82rem;
-      color: #7dd3fc;
-      padding: 0 4px;
-    }
-    .toast.error { color: #fca5a5; }
-
     /* Logs */
     .log-box {
-      background: #050811;
-      border: 1px solid rgba(148, 163, 184, 0.14);
+      background: rgba(3, 8, 20, 0.82);
+      border: 1px solid rgba(56, 189, 248, 0.16);
       border-radius: 10px;
       padding: 10px;
-      height: 150px;
+      height: 148px;
       overflow-y: auto;
-      font-family: Consolas, "Cascadia Code", monospace;
-      font-size: 0.74rem;
-      line-height: 1.45;
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 0.72rem;
+      line-height: 1.48;
       color: #cbd5e1;
     }
     .log-line { white-space: pre-wrap; word-break: break-word; }
     .log-ts { color: #64748b; }
-    .log-src { color: #38bdf8; }
+    .log-src { color: var(--cyan); }
 
     .plan-list {
       display: flex;
@@ -302,8 +761,8 @@
     }
 
     .plan-item {
-      border: 1px solid var(--border);
-      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid var(--glass-border);
+      background: rgba(8, 20, 42, 0.65);
       border-radius: 12px;
       padding: 11px 12px;
       display: flex;
@@ -316,15 +775,15 @@
       justify-content: space-between;
       align-items: center;
       gap: 8px;
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       font-weight: 600;
     }
 
     .plan-body {
-      font-size: 0.78rem;
+      font-size: 0.76rem;
       color: var(--muted);
       white-space: pre-wrap;
-      line-height: 1.4;
+      line-height: 1.42;
     }
 
     .plan-actions {
@@ -337,134 +796,722 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      font-size: 0.75rem;
+      font-size: 0.72rem;
       color: var(--muted);
-      padding: 0 4px;
+      padding: 2px 6px;
     }
   </style>
 </head>
 <body>
   <main class="shell">
-    <section class="header">
-      <div id="orb" class="orb"></div>
-      <div class="title-block">
-        <h1>J.A.R.V.I.S.</h1>
-        <div class="status-line">
-          <span id="voiceBadge" class="pill">Idle</span>
-          <span id="tgBadge" class="pill">Telegram Off</span>
+    <!-- 3D GLOWING ORB HUD VISUALIZATION -->
+    <section id="hudStage" class="hud-stage" data-orb-state="standby">
+      <div class="orb-viewport" title="Click orb to toggle Voice Live / Standby">
+        <canvas id="orbCanvas" width="620" height="620"></canvas>
+        <div id="orb" class="orb standby orb-state-anchor" aria-hidden="true"></div>
+
+        <div class="hud-telemetry top-right">
+          <span id="hudTelTop">GAIN: <span class="accent">AUTO</span> &bull; 60FPS</span>
+        </div>
+        <div class="hud-telemetry bottom-right">
+          <span id="hudTelBottom">READY // <span class="accent">VOICE INPUT</span></span>
+        </div>
+      </div>
+
+      <div class="hud-glass-panel">
+        <span class="corner tl"></span>
+        <span class="corner tr"></span>
+        <span class="corner bl"></span>
+        <span class="corner br"></span>
+
+        <div class="hud-top-bar">
+          <div class="hud-brand-tag">
+            <span class="dot"></span>
+            <span>J.A.R.V.I.S.</span>
+          </div>
+          <button id="btnHudExpand" class="hud-icon-btn" title="Toggle Full Control Deck" onclick="toggleControlDeck()">
+            <svg viewBox="0 0 24 24">
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <polyline points="9 21 3 21 3 15"></polyline>
+              <line x1="21" y1="3" x2="14" y2="10"></line>
+              <line x1="3" y1="21" x2="10" y2="14"></line>
+            </svg>
+          </button>
+        </div>
+
+        <div class="hud-pill-row">
+          <div class="status-pill-main">
+            <span class="status-dot"></span>
+            <div class="pill-text">
+              <span class="pill-title">J.A.R.V.I.S.</span>
+              <span id="hudStateLabel" class="pill-sub">STANDBY MODE</span>
+            </div>
+            <div class="mini-eq" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span><span></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hud-bottom-bar">
+          <div class="hud-btn-group">
+            <button id="hudMicBtn" class="hud-icon-btn" title="Start Voice (Listening)" onclick="sendAction('start_voice')">
+              <svg viewBox="0 0 24 24">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                <line x1="12" y1="19" x2="12" y2="22"></line>
+              </svg>
+            </button>
+            <button id="hudMuteBtn" class="hud-icon-btn danger-icon" title="Stop Voice / Mute" onclick="sendAction('stop_voice')">
+              <svg viewBox="0 0 24 24">
+                <line x1="2" y1="2" x2="22" y2="22"></line>
+                <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"></path>
+                <path d="M5 10v2a7 7 0 0 0 12 5"></path>
+                <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"></path>
+                <path d="M9 9v3a3 3 0 0 0 5.12 2.12"></path>
+                <line x1="12" y1="19" x2="12" y2="22"></line>
+              </svg>
+            </button>
+          </div>
+
+          <div class="wave-strip">
+            <canvas id="waveCanvas" width="420" height="64"></canvas>
+          </div>
+
+          <div class="hud-btn-group">
+            <button id="hudSettingsBtn" class="hud-icon-btn" title="Settings & Control Panel" onclick="toggleControlDeck(true)">
+              <svg viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"></path>
+              </svg>
+            </button>
+            <button id="hudCompactBtn" class="hud-icon-btn" title="Compact HUD Only" onclick="toggleControlDeck(false)">
+              <svg viewBox="0 0 24 24">
+                <line x1="5" y1="12" x2="19" y2="12"></line>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="hud-meta-row">
+          <div class="badge-group">
+            <span id="voiceBadge" class="pill">Voice Idle</span>
+            <span id="tgBadge" class="pill">Telegram Off</span>
+          </div>
+          <div class="state-sim" title="Preview Orb States (auto-syncs when voice is active)">
+            <button type="button" data-preview="listening" onclick="setPreviewState('listening')">Listening</button>
+            <button type="button" data-preview="standby" class="selected" onclick="setPreviewState('standby')">Standby</button>
+            <button type="button" data-preview="idle" onclick="setPreviewState('idle')">Idle</button>
+          </div>
         </div>
       </div>
     </section>
 
     <div id="toast" class="toast"></div>
 
-    <section class="card">
-      <div class="card-title">
-        <span>Activate Jarvis</span>
-        <span id="voiceUptime"></span>
-      </div>
-      <div class="btn-grid">
-        <button id="btnVoiceLive" class="primary" onclick="sendAction('start_voice_live')">
-          <span>🎙️ Voice (Live)</span>
-          <span class="sub">Gemini Live audio</span>
-        </button>
-        <button id="btnVoice11" onclick="sendAction('start_voice_elevenlabs')">
-          <span>🔊 Voice (11Labs)</span>
-          <span class="sub">ElevenLabs agent</span>
-        </button>
-        <button id="btnWake" onclick="sendAction('start_wake')">
-          <span>👂 Wake Standby</span>
-          <span class="sub" id="wakeSub">Say "Hey Jarvis"</span>
-        </button>
-        <button id="btnStopVoice" class="danger" onclick="sendAction('stop_voice')">
-          <span>⏹️ Stop Voice</span>
-          <span class="sub">Return to idle</span>
-        </button>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="card-title">
-        <span>Telegram Remote Bridge</span>
-        <span id="tgUptime"></span>
-      </div>
-      <div class="row-between">
-        <div style="font-size:0.84rem; color:var(--muted);" id="tgHint">
-          Use /start in Telegram to control Jarvis from your phone.
+    <!-- EXPANDABLE CONTROL DECK -->
+    <div id="controlDeck" class="control-deck">
+      <section class="card">
+        <div class="card-title">
+          <span>Activate Jarvis</span>
+          <span id="voiceUptime"></span>
         </div>
-        <button id="btnTelegramToggle" class="inline-btn" onclick="toggleTelegram()">
-          Start
-        </button>
-      </div>
-    </section>
+        <div class="btn-grid">
+          <button id="btnVoiceLive" class="ctrl-btn primary" onclick="sendAction('start_voice_live')">
+            <span>Voice (Live)</span>
+            <span class="sub">Gemini Live audio</span>
+          </button>
+          <button id="btnVoice11" class="ctrl-btn" onclick="sendAction('start_voice_elevenlabs')">
+            <span>Voice (11Labs)</span>
+            <span class="sub">ElevenLabs agent</span>
+          </button>
+          <button id="btnWake" class="ctrl-btn" onclick="sendAction('start_wake')">
+            <span>Wake Standby</span>
+            <span class="sub" id="wakeSub">Say "Hey Jarvis"</span>
+          </button>
+          <button id="btnStopVoice" class="ctrl-btn danger" onclick="sendAction('stop_voice')">
+            <span>Stop Voice</span>
+            <span class="sub">Return to standby</span>
+          </button>
+        </div>
+      </section>
 
-    <section class="card">
-      <div class="card-title"><span>Quick Settings</span></div>
-      <div class="settings-grid">
-        <div class="setting-row">
-          <span>Voice Backend</span>
-          <div class="seg-group" style="width:210px;">
-            <button class="seg-btn" data-backend="live" onclick="setBackend('live')">Gemini Live</button>
-            <button class="seg-btn" data-backend="elevenlabs" onclick="setBackend('elevenlabs')">ElevenLabs</button>
+      <section class="card">
+        <div class="card-title">
+          <span>Telegram Remote Bridge</span>
+          <span id="tgUptime"></span>
+        </div>
+        <div class="row-between">
+          <div style="font-size:0.82rem; color:var(--muted);" id="tgHint">
+            Use /start in Telegram to control Jarvis from your phone.
+          </div>
+          <button id="btnTelegramToggle" class="inline-btn" onclick="toggleTelegram()">
+            Start
+          </button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><span>Quick Settings</span></div>
+        <div class="settings-grid">
+          <div class="setting-row">
+            <span>Voice Backend</span>
+            <div class="seg-group" style="width:210px;">
+              <button class="seg-btn" data-backend="live" onclick="setBackend('live')">Gemini Live</button>
+              <button class="seg-btn" data-backend="elevenlabs" onclick="setBackend('elevenlabs')">ElevenLabs</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <span>Tool Mode</span>
+            <div class="seg-group" style="width:210px;">
+              <button class="seg-btn" data-mode="all" onclick="setMode('all')">All</button>
+              <button class="seg-btn" data-mode="daily" onclick="setMode('daily')">Daily</button>
+              <button class="seg-btn" data-mode="pc" onclick="setMode('pc')">PC</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <span>PC Control Safety</span>
+            <div class="seg-group" style="width:210px;">
+              <button class="seg-btn" data-dry="true" onclick="setDryRun(true)">Dry-Run</button>
+              <button class="seg-btn" data-dry="false" onclick="setDryRun(false)">Live</button>
+            </div>
           </div>
         </div>
-        <div class="setting-row">
-          <span>Tool Mode</span>
-          <div class="seg-group" style="width:210px;">
-            <button class="seg-btn" data-mode="all" onclick="setMode('all')">All</button>
-            <button class="seg-btn" data-mode="daily" onclick="setMode('daily')">Daily</button>
-            <button class="seg-btn" data-mode="pc" onclick="setMode('pc')">PC</button>
-          </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <span>System-2 Task Plans</span>
+          <span id="planCount"></span>
         </div>
-        <div class="setting-row">
-          <span>PC Control Safety</span>
-          <div class="seg-group" style="width:210px;">
-            <button class="seg-btn" data-dry="true" onclick="setDryRun(true)">Dry-Run</button>
-            <button class="seg-btn" data-dry="false" onclick="setDryRun(false)">Live</button>
-          </div>
+        <div id="planList" class="plan-list">
+          <div style="font-size:0.8rem; color:var(--muted);">No task plans yet.</div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="card">
-      <div class="card-title">
-        <span>System-2 Task Plans</span>
-        <span id="planCount"></span>
-      </div>
-      <div id="planList" class="plan-list">
-        <div style="font-size:0.82rem; color:var(--muted);">No task plans yet.</div>
-      </div>
-    </section>
+      <section class="card">
+        <div class="card-title">
+          <span>Learned Skills</span>
+          <span id="skillCount"></span>
+        </div>
+        <div id="skillList" class="plan-list">
+          <div style="font-size:0.8rem; color:var(--muted);">No learned skills yet.</div>
+        </div>
+      </section>
 
-    <section class="card">
-      <div class="card-title">
-        <span>Learned Skills</span>
-        <span id="skillCount"></span>
-      </div>
-      <div id="skillList" class="plan-list">
-        <div style="font-size:0.82rem; color:var(--muted);">No learned skills yet.</div>
-      </div>
-    </section>
+      <section class="card">
+        <div class="card-title">
+          <span>Activity Log</span>
+          <button class="inline-btn danger" style="padding:4px 10px; font-size:0.72rem;" onclick="sendAction('stop_all')">
+            Stop All
+          </button>
+        </div>
+        <div id="logBox" class="log-box"></div>
+      </section>
 
-    <section class="card">
-      <div class="card-title">
-        <span>Activity Log</span>
-        <button class="inline-btn danger" style="padding:4px 10px; font-size:0.74rem;" onclick="sendAction('stop_all')">
-          Stop All
-        </button>
+      <div class="footer">
+        <span>J.A.R.V.I.S. Localhost HUD &bull; Zero-CDN Offline</span>
+        <span id="launcherUptime"></span>
       </div>
-      <div id="logBox" class="log-box"></div>
-    </section>
-
-    <div class="footer">
-      <span>Localhost Control • No IDE needed</span>
-      <span id="launcherUptime"></span>
     </div>
   </main>
 
   <script>
     const TOKEN = document.querySelector('meta[name="jarvis-token"]').getAttribute('content');
     let currentStatus = null;
+    let previewOverride = "standby"; // Used when backend voice is idle so user can inspect states
+
+    /* =====================================================================
+       3D GLOWING ORB + RADIAL HUD + HORIZONTAL WAVEFORM ENGINE (Canvas 2D)
+       Sleek Cyan (#00e5ff / #38bdf8) & Dark Blue (#061636 / #1d4ed8) Palette
+       Dynamic States:
+         - listening : Smooth glowing pulse, lively 3D plasma ribbons & waveforms
+         - standby   : Solid poised orb, steady glow, calm telemetry ring
+         - idle      : Low-power deep-blue core, dormant reticle
+       ===================================================================== */
+    const OrbHUD = (() => {
+      const orbCanvas = document.getElementById("orbCanvas");
+      const orbCtx = orbCanvas.getContext("2d");
+      const waveCanvas = document.getElementById("waveCanvas");
+      const waveCtx = waveCanvas.getContext("2d");
+
+      const state = {
+        mode: "standby", // "listening" | "standby" | "idle"
+        // Smoothly interpolated animation parameters
+        energy: 0.25,
+        pulseAmp: 0.0,
+        speed: 0.45,
+        glow: 0.6,
+        waveAmp: 0.12,
+        t: 0,
+      };
+
+      const TARGETS = {
+        listening:    { energy: 1.0,  pulseAmp: 1.0,  speed: 1.45, glow: 1.0,  waveAmp: 1.0  },
+        thinking:     { energy: 0.85, pulseAmp: 0.55, speed: 2.1,  glow: 0.92, waveAmp: 0.45 },
+        tool_running: { energy: 1.15, pulseAmp: 0.85, speed: 2.8,  glow: 1.15, waveAmp: 0.85 },
+        speaking:     { energy: 1.05, pulseAmp: 1.15, speed: 1.75, glow: 1.08, waveAmp: 1.15 },
+        error:        { energy: 0.75, pulseAmp: 0.4,  speed: 0.9,  glow: 0.95, waveAmp: 0.35 },
+        standby:      { energy: 0.35, pulseAmp: 0.0,  speed: 0.32, glow: 0.68, waveAmp: 0.16 },
+        idle:         { energy: 0.12, pulseAmp: 0.0,  speed: 0.15, glow: 0.32, waveAmp: 0.04 },
+      };
+
+      // Pre-seeded 3D floating micro-particles around the orb
+      const particles = Array.from({ length: 34 }, (_, i) => ({
+        theta: (i / 34) * Math.PI * 2 + Math.random() * 0.4,
+        phi: Math.acos(2 * Math.random() - 1),
+        radius: 0.85 + Math.random() * 0.58,
+        speed: (0.2 + Math.random() * 0.55) * (Math.random() < 0.5 ? 1 : -1),
+        size: 0.9 + Math.random() * 1.9,
+        phase: Math.random() * Math.PI * 2,
+      }));
+
+      // 3D plasma ribbons inside the sphere
+      const ribbons = [
+        { freqA: 2.0, freqB: 3.0, phase: 0.0, tiltX: 0.55, tiltY: 0.25, color: "rgba(0, 240, 255, ", width: 2.8 },
+        { freqA: 3.0, freqB: 2.0, phase: 1.7, tiltX: -0.65, tiltY: 0.8, color: "rgba(56, 189, 248, ", width: 2.4 },
+        { freqA: 2.0, freqB: 4.0, phase: 3.1, tiltX: 0.9, tiltY: -0.5, color: "rgba(37, 99, 235, ", width: 3.2 },
+        { freqA: 1.5, freqB: 2.5, phase: 4.5, tiltX: -0.35, tiltY: -0.9, color: "rgba(125, 211, 252, ", width: 2.0 },
+        { freqA: 3.5, freqB: 1.5, phase: 2.4, tiltX: 0.2, tiltY: 1.15, color: "rgba(0, 210, 255, ", width: 1.7 },
+      ];
+
+      // 3D tilted orbital rings
+      const orbits = [
+        { rx: 1.32, ry: 0.36, rot: -0.24, speed: 0.95, nodePhase: 0.4, alpha: 0.52 },
+        { rx: 1.18, ry: 0.44, rot: 0.38,  speed: -0.7, nodePhase: 2.8, alpha: 0.34 },
+      ];
+
+      function lerp(a, b, k) { return a + (b - a) * k; }
+
+      function setMode(nextMode, detail = "") {
+        if (!TARGETS[nextMode]) nextMode = "standby";
+        state.mode = nextMode;
+        const stage = document.getElementById("hudStage");
+        stage.setAttribute("data-orb-state", nextMode);
+
+        const labelEl = document.getElementById("hudStateLabel");
+        const bottomTel = document.getElementById("hudTelBottom");
+        if (nextMode === "listening") {
+          labelEl.textContent = "LISTENING...";
+          bottomTel.innerHTML = 'ACTIVE // <span class="accent">VOICE INPUT</span>';
+        } else if (nextMode === "thinking") {
+          labelEl.textContent = "THINKING...";
+          bottomTel.innerHTML = 'COGNITION // <span class="accent">PROCESSING</span>';
+        } else if (nextMode === "tool_running") {
+          const tag = detail ? detail.toUpperCase().slice(0, 18) : "EXECUTING";
+          labelEl.textContent = `RUNNING ${tag}`;
+          bottomTel.innerHTML = 'ACTION // <span class="accent">TOOL EXEC</span>';
+        } else if (nextMode === "speaking") {
+          labelEl.textContent = "SPEAKING...";
+          bottomTel.innerHTML = 'VOICE // <span class="accent">AUDIO OUT</span>';
+        } else if (nextMode === "error") {
+          labelEl.textContent = "ATTENTION";
+          bottomTel.innerHTML = 'ALERT // <span class="accent">RECOVERING</span>';
+        } else if (nextMode === "standby") {
+          labelEl.textContent = "STANDBY MODE";
+          bottomTel.innerHTML = 'STANDBY // <span class="accent">SOLID CORE</span>';
+        } else {
+          labelEl.textContent = "IDLE // READY";
+          bottomTel.innerHTML = 'IDLE // <span class="accent">LOW POWER</span>';
+        }
+      }
+
+      function drawReticleAndRadialWave(ctx, cx, cy, baseR, t) {
+        const dialR = baseR * 1.48;
+        const outerR = baseR * 1.66;
+        const rotOffset = t * (state.mode === "listening" ? 0.12 : 0.025);
+
+        ctx.save();
+        ctx.translate(cx, cy);
+
+        // Outer subtle HUD telemetry leader lines (matching reference image)
+        ctx.strokeStyle = `rgba(56, 189, 248, ${0.28 + state.glow * 0.22})`;
+        ctx.lineWidth = 1.2;
+        // Top-right leader
+        ctx.beginPath();
+        ctx.moveTo(dialR * 0.72, -dialR * 0.68);
+        ctx.lineTo(outerR * 0.96, -outerR * 0.88);
+        ctx.lineTo(outerR * 1.18, -outerR * 0.88);
+        ctx.stroke();
+        // Bottom-right leader
+        ctx.beginPath();
+        ctx.moveTo(dialR * 0.72, dialR * 0.68);
+        ctx.lineTo(outerR * 0.96, outerR * 0.88);
+        ctx.lineTo(outerR * 1.18, outerR * 0.88);
+        ctx.stroke();
+
+        // Small cyan anchor dots on leader joints
+        ctx.fillStyle = `rgba(0, 229, 255, ${0.55 + state.glow * 0.45})`;
+        ctx.beginPath();
+        ctx.arc(dialR * 0.72, -dialR * 0.68, 2.5, 0, Math.PI * 2);
+        ctx.arc(dialR * 0.72, dialR * 0.68, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Thin concentric reticle ring
+        ctx.strokeStyle = `rgba(56, 189, 248, ${0.22 + state.glow * 0.2})`;
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.arc(0, 0, dialR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Outer precision bracket arcs (left & right)
+        ctx.strokeStyle = `rgba(0, 229, 255, ${0.32 + state.glow * 0.35})`;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(0, 0, outerR, -0.58 + rotOffset * 0.2, 0.58 + rotOffset * 0.2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, 0, outerR, Math.PI - 0.58 + rotOffset * 0.2, Math.PI + 0.58 + rotOffset * 0.2);
+        ctx.stroke();
+
+        // Precision degree ticks around the dial
+        const ticks = 72;
+        for (let i = 0; i < ticks; i++) {
+          const ang = (i / ticks) * Math.PI * 2 + rotOffset;
+          const isMajor = i % 9 === 0;
+          const inner = dialR + (isMajor ? 3 : 4);
+          const outer = dialR + (isMajor ? 14 : 8);
+          ctx.strokeStyle = isMajor
+            ? `rgba(0, 229, 255, ${0.42 + state.glow * 0.4})`
+            : `rgba(125, 211, 252, ${0.18 + state.glow * 0.22})`;
+          ctx.lineWidth = isMajor ? 1.8 : 1.0;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(ang) * inner, Math.sin(ang) * inner);
+          ctx.lineTo(Math.cos(ang) * outer, Math.sin(ang) * outer);
+          ctx.stroke();
+        }
+
+        // Radial circular audio waveform equalizer ring around the orb
+        const bars = 96;
+        for (let i = 0; i < bars; i++) {
+          const ang = (i / bars) * Math.PI * 2 - rotOffset * 0.5;
+          // Multi-harmonic wave envelope
+          const env =
+            Math.abs(Math.sin(i * 0.34 + t * 3.4)) * 0.55 +
+            Math.abs(Math.cos(i * 0.72 - t * 2.3)) * 0.45;
+          const burst = Math.pow(Math.max(0, Math.sin(i * 0.13 + t * 1.4)), 2);
+          const amp = (3 + (env * 16 + burst * 14) * state.waveAmp);
+
+          const rIn = dialR - amp * 0.58;
+          const rOut = dialR + amp * 0.42;
+
+          ctx.strokeStyle = state.mode === "listening"
+            ? `rgba(0, 229, 255, ${0.28 + env * 0.55})`
+            : `rgba(56, 189, 248, ${0.14 + env * 0.2})`;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(ang) * rIn, Math.sin(ang) * rIn);
+          ctx.lineTo(Math.cos(ang) * rOut, Math.sin(ang) * rOut);
+          ctx.stroke();
+        }
+
+        ctx.restore();
+      }
+
+      function drawOrbitalArc(ctx, cx, cy, baseR, orbit, t, isFront) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(orbit.rot);
+
+        const rx = baseR * orbit.rx;
+        const ry = baseR * orbit.ry;
+        const startA = isFront ? 0 : Math.PI;
+        const endA = isFront ? Math.PI : Math.PI * 2;
+
+        ctx.strokeStyle = isFront
+          ? `rgba(0, 229, 255, ${orbit.alpha * (0.55 + state.glow * 0.55)})`
+          : `rgba(29, 78, 216, ${orbit.alpha * 0.45})`;
+        ctx.lineWidth = isFront ? 2.1 : 1.3;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rx, ry, 0, startA, endA);
+        ctx.stroke();
+
+        // Orbiting glowing node
+        const nodeAngle = (t * orbit.speed + orbit.nodePhase) % (Math.PI * 2);
+        const normAngle = nodeAngle < 0 ? nodeAngle + Math.PI * 2 : nodeAngle;
+        const nodeInFront = normAngle >= 0 && normAngle <= Math.PI;
+        if (nodeInFront === isFront) {
+          const nx = Math.cos(normAngle) * rx;
+          const ny = Math.sin(normAngle) * ry;
+          const nodeGlow = ctx.createRadialGradient(nx, ny, 0, nx, ny, 12);
+          nodeGlow.addColorStop(0, "rgba(224, 247, 255, 0.95)");
+          nodeGlow.addColorStop(0.35, "rgba(0, 229, 255, 0.7)");
+          nodeGlow.addColorStop(1, "rgba(0, 229, 255, 0)");
+          ctx.fillStyle = nodeGlow;
+          ctx.beginPath();
+          ctx.arc(nx, ny, 12, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.restore();
+      }
+
+      function drawOrb(ctx, w, h, t) {
+        ctx.clearRect(0, 0, w, h);
+        const cx = w * 0.5;
+        const cy = h * 0.5;
+
+        // Smooth pulsing scale ONLY when listening (solid steady radius in standby/idle)
+        const pulseWave = Math.sin(t * 2.8) * 0.5 + 0.5;
+        const pulseScale = 1 + (pulseWave * 0.055 * state.pulseAmp);
+        const baseR = w * 0.255 * pulseScale;
+
+        // 1. Deep Ambient Cyan & Cobalt Outer Aura
+        const auraR = baseR * (1.85 + pulseWave * 0.22 * state.pulseAmp);
+        const aura = ctx.createRadialGradient(cx, cy, baseR * 0.35, cx, cy, auraR);
+        aura.addColorStop(0, `rgba(0, 229, 255, ${0.28 * state.glow})`);
+        aura.addColorStop(0.42, `rgba(14, 116, 214, ${0.22 * state.glow})`);
+        aura.addColorStop(0.72, `rgba(10, 36, 99, ${0.12 * state.glow})`);
+        aura.addColorStop(1, "rgba(2, 6, 18, 0)");
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(cx, cy, auraR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 2. Precision HUD Reticle & Radial Waveform
+        drawReticleAndRadialWave(ctx, cx, cy, baseR, t);
+
+        // 3. Back halves of 3D Orbital Rings
+        for (const o of orbits) drawOrbitalArc(ctx, cx, cy, baseR, o, t, false);
+
+        // 4. 3D Core Glass Sphere Base (Dark Blue → Sapphire Depth)
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
+        ctx.clip();
+
+        const sphereGrad = ctx.createRadialGradient(
+          cx - baseR * 0.28, cy - baseR * 0.28, baseR * 0.06,
+          cx, cy, baseR
+        );
+        if (state.mode === "standby") {
+          // Solid, composed deep cobalt-cyan standby core
+          sphereGrad.addColorStop(0, "rgba(56, 189, 248, 0.52)");
+          sphereGrad.addColorStop(0.32, "rgba(18, 66, 148, 0.88)");
+          sphereGrad.addColorStop(0.72, "rgba(6, 24, 62, 0.96)");
+          sphereGrad.addColorStop(1, "rgba(2, 10, 30, 0.98)");
+        } else if (state.mode === "listening") {
+          // Luminous energetic cyan core
+          sphereGrad.addColorStop(0, "rgba(165, 243, 252, 0.62)");
+          sphereGrad.addColorStop(0.28, "rgba(14, 145, 225, 0.72)");
+          sphereGrad.addColorStop(0.68, "rgba(8, 36, 94, 0.92)");
+          sphereGrad.addColorStop(1, "rgba(2, 12, 34, 0.98)");
+        } else {
+          // Low-power idle core
+          sphereGrad.addColorStop(0, "rgba(30, 80, 150, 0.42)");
+          sphereGrad.addColorStop(0.45, "rgba(8, 25, 62, 0.92)");
+          sphereGrad.addColorStop(1, "rgba(2, 8, 22, 0.98)");
+        }
+        ctx.fillStyle = sphereGrad;
+        ctx.fillRect(cx - baseR, cy - baseR, baseR * 2, baseR * 2);
+
+        // 5. Internal 3D Volumetric Plasma Energy Ribbons (Additive Blending)
+        ctx.globalCompositeOperation = "lighter";
+        const segments = 68;
+        for (const r of ribbons) {
+          ctx.beginPath();
+          for (let i = 0; i <= segments; i++) {
+            const u = (i / segments) * Math.PI * 2;
+            // Parametric 3D spherical energy loop
+            const rawX = Math.sin(u * r.freqA + t * 0.9 + r.phase) * Math.cos(u + t * 0.35);
+            const rawY = Math.cos(u * r.freqB - t * 0.75 + r.phase) * 0.86;
+            const rawZ = Math.sin(u * r.freqA + r.phase + t * 0.55) * Math.sin(u);
+
+            // 3D rotation
+            const cosX = Math.cos(r.tiltX + t * 0.25);
+            const sinX = Math.sin(r.tiltX + t * 0.25);
+            const y1 = rawY * cosX - rawZ * sinX;
+            const z1 = rawY * sinX + rawZ * cosX;
+
+            const cosY = Math.cos(r.tiltY + t * 0.32);
+            const sinY = Math.sin(r.tiltY + t * 0.32);
+            const x2 = rawX * cosY + z1 * sinY;
+            const z2 = -rawX * sinY + z1 * cosY;
+
+            const persp = 1 / (2.3 - z2 * 0.62);
+            const px = cx + x2 * baseR * 1.85 * persp;
+            const py = cy + y1 * baseR * 1.85 * persp;
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          const ribbonAlpha = (0.18 + state.energy * 0.44);
+          ctx.strokeStyle = `${r.color}${ribbonAlpha.toFixed(3)})`;
+          ctx.lineWidth = r.width * (1.0 + state.energy * 0.6);
+          ctx.shadowColor = "rgba(0, 229, 255, 0.85)";
+          ctx.shadowBlur = 12 + state.glow * 14;
+          ctx.stroke();
+
+          // Crisp bright filament core line
+          ctx.strokeStyle = `rgba(224, 247, 255, ${(0.08 + state.energy * 0.26).toFixed(3)})`;
+          ctx.lineWidth = r.width * 0.35;
+          ctx.shadowBlur = 4;
+          ctx.stroke();
+        }
+
+        // Inner bright cyan plasma hotspot (pulses when listening, solid glow in standby)
+        const coreR = baseR * (0.48 + pulseWave * 0.14 * state.pulseAmp);
+        const coreGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreR);
+        coreGrad.addColorStop(0, `rgba(224, 247, 255, ${0.32 + state.energy * 0.42})`);
+        coreGrad.addColorStop(0.4, `rgba(0, 229, 255, ${0.22 + state.energy * 0.32})`);
+        coreGrad.addColorStop(1, "rgba(0, 229, 255, 0)");
+        ctx.fillStyle = coreGrad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Glassmorphic specular reflection highlight (top-left arc)
+        ctx.globalCompositeOperation = "source-over";
+        const specGrad = ctx.createRadialGradient(
+          cx - baseR * 0.36, cy - baseR * 0.38, baseR * 0.04,
+          cx - baseR * 0.28, cy - baseR * 0.28, baseR * 0.62
+        );
+        specGrad.addColorStop(0, "rgba(235, 250, 255, 0.52)");
+        specGrad.addColorStop(0.35, "rgba(125, 211, 252, 0.16)");
+        specGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
+        ctx.fillStyle = specGrad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Fresnel inner rim light
+        const rimGrad = ctx.createRadialGradient(cx, cy, baseR * 0.72, cx, cy, baseR);
+        rimGrad.addColorStop(0, "rgba(0, 229, 255, 0)");
+        rimGrad.addColorStop(0.82, `rgba(56, 189, 248, ${0.22 + state.glow * 0.28})`);
+        rimGrad.addColorStop(1, `rgba(186, 230, 253, ${0.5 + state.glow * 0.45})`);
+        ctx.fillStyle = rimGrad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+
+        // Crisp 3D outer glass rim stroke
+        ctx.save();
+        ctx.strokeStyle = state.mode === "listening"
+          ? `rgba(0, 240, 255, ${0.65 + pulseWave * 0.35})`
+          : `rgba(56, 189, 248, ${0.42 + state.glow * 0.3})`;
+        ctx.lineWidth = state.mode === "listening" ? 2.4 : 2.0;
+        ctx.shadowColor = "rgba(0, 229, 255, 0.9)";
+        ctx.shadowBlur = state.mode === "listening" ? (18 + pulseWave * 12) : 10;
+        ctx.beginPath();
+        ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+
+        // 6. Front halves of 3D Orbital Rings
+        for (const o of orbits) drawOrbitalArc(ctx, cx, cy, baseR, o, t, true);
+
+        // 7. Floating Micro-Particles
+        ctx.save();
+        for (const p of particles) {
+          const ang = p.theta + t * p.speed * (0.4 + state.speed * 0.6);
+          const x = cx + Math.cos(ang) * Math.sin(p.phi) * baseR * p.radius;
+          const y = cy + Math.sin(ang) * Math.sin(p.phi) * baseR * p.radius * 0.72 + Math.cos(p.phi) * baseR * 0.48;
+          const twinkle = 0.35 + 0.65 * Math.abs(Math.sin(t * 2.1 + p.phase));
+          const a = twinkle * (0.25 + state.glow * 0.65);
+          ctx.fillStyle = `rgba(165, 243, 252, ${a.toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(x, y, p.size, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      function drawHorizontalWaveform(ctx, w, h, t) {
+        ctx.clearRect(0, 0, w, h);
+        const midY = h * 0.5;
+        const barCount = 44;
+        const gap = w / barCount;
+
+        // Subtle horizontal baseline
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, midY);
+        ctx.lineTo(w, midY);
+        ctx.stroke();
+
+        for (let i = 0; i < barCount; i++) {
+          const norm = (i / (barCount - 1)) * 2 - 1; // -1..1
+          const windowBell = Math.exp(-norm * norm * 3.1); // tapered at edges
+          const wave =
+            Math.abs(Math.sin(i * 0.48 + t * 5.2)) * 0.55 +
+            Math.abs(Math.cos(i * 0.92 - t * 3.6)) * 0.45;
+          const hVal = Math.max(2, windowBell * (3 + wave * (h * 0.82) * state.waveAmp));
+          const x = i * gap + gap * 0.5;
+
+          const grad = ctx.createLinearGradient(x, midY - hVal * 0.5, x, midY + hVal * 0.5);
+          if (state.mode === "listening") {
+            grad.addColorStop(0, "rgba(0, 229, 255, 0.92)");
+            grad.addColorStop(0.5, "rgba(224, 247, 255, 0.98)");
+            grad.addColorStop(1, "rgba(29, 78, 216, 0.85)");
+          } else {
+            grad.addColorStop(0, "rgba(56, 189, 248, 0.55)");
+            grad.addColorStop(0.5, "rgba(125, 211, 252, 0.72)");
+            grad.addColorStop(1, "rgba(29, 78, 216, 0.45)");
+          }
+
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.roundRect(x - 1.5, midY - hVal * 0.5, 3, hVal, 2);
+          ctx.fill();
+        }
+      }
+
+      let lastTs = performance.now();
+      function loop(now) {
+        const dt = Math.min(0.05, (now - lastTs) / 1000);
+        lastTs = now;
+
+        const target = TARGETS[state.mode] || TARGETS.standby;
+        const k = Math.min(1, dt * 4.5);
+        state.energy = lerp(state.energy, target.energy, k);
+        state.pulseAmp = lerp(state.pulseAmp, target.pulseAmp, k);
+        state.speed = lerp(state.speed, target.speed, k);
+        state.glow = lerp(state.glow, target.glow, k);
+        state.waveAmp = lerp(state.waveAmp, target.waveAmp, k);
+        state.t += dt * state.speed;
+
+        drawOrb(orbCtx, orbCanvas.width, orbCanvas.height, state.t);
+        drawHorizontalWaveform(waveCtx, waveCanvas.width, waveCanvas.height, state.t);
+        requestAnimationFrame(loop);
+      }
+
+      // Clicking the orb toggles voice listening / standby
+      orbCanvas.addEventListener("click", () => {
+        if (currentStatus && currentStatus.voice && currentStatus.voice.running) {
+          sendAction("stop_voice");
+        } else {
+          sendAction("start_voice");
+        }
+      });
+
+      setMode("standby");
+      requestAnimationFrame(loop);
+      return { setMode };
+    })();
+
+    /* =====================================================================
+       HUD UI INTERACTIONS & LAUNCHER API INTEGRATION
+       ===================================================================== */
+    function toggleControlDeck(forceExpand) {
+      const deck = document.getElementById("controlDeck");
+      const expand = typeof forceExpand === "boolean" ? forceExpand : deck.classList.contains("collapsed");
+      deck.classList.toggle("collapsed", !expand);
+      document.getElementById("hudSettingsBtn").classList.toggle("active", expand);
+      document.getElementById("hudCompactBtn").classList.toggle("active", !expand);
+    }
+
+    function setPreviewState(mode) {
+      previewOverride = mode;
+      document.querySelectorAll("[data-preview]").forEach((btn) => {
+        btn.classList.toggle("selected", btn.getAttribute("data-preview") === mode);
+      });
+      // Apply immediately if voice is not actively driving the orb
+      const voiceRunning = Boolean(currentStatus && currentStatus.voice && currentStatus.voice.running);
+      if (!voiceRunning) {
+        OrbHUD.setMode(mode);
+      }
+    }
 
     function fmtUptime(secs) {
       if (!secs || secs <= 0) return "";
@@ -528,17 +1575,34 @@
       const orb = document.getElementById("orb");
       const voiceBadge = document.getElementById("voiceBadge");
       const tgBadge = document.getElementById("tgBadge");
+      const hudMicBtn = document.getElementById("hudMicBtn");
+      const hudMuteBtn = document.getElementById("hudMuteBtn");
+      const hudTelTop = document.getElementById("hudTelTop");
+
+      const backendTag = (cfg.backend || "live").toUpperCase();
+      const modeTag = (cfg.mode || "all").toUpperCase();
+      hudTelTop.innerHTML = `SYS: <span class="accent">${backendTag}</span> &bull; ${modeTag}`;
 
       if (voice.running) {
         const isWake = (voice.profile || "").startsWith("wake_");
-        orb.className = isWake ? "orb standby" : "orb active";
+        orb.className = isWake ? "orb standby orb-state-anchor" : "orb active orb-state-anchor";
         voiceBadge.className = isWake ? "pill warn" : "pill active";
         voiceBadge.textContent = voice.label || "Active";
+        const liveOrb = st.orb_state || {};
+        const activeOrbMode = liveOrb.state || (isWake ? "standby" : "listening");
+        OrbHUD.setMode(activeOrbMode, liveOrb.detail || "");
+        document.querySelectorAll("[data-preview]").forEach((btn) => {
+          btn.classList.toggle("selected", btn.getAttribute("data-preview") === activeOrbMode);
+        });
       } else {
-        orb.className = "orb";
+        orb.className = "orb orb-state-anchor";
         voiceBadge.className = "pill";
         voiceBadge.textContent = "Voice Idle";
+        OrbHUD.setMode(previewOverride || "standby");
       }
+
+      hudMicBtn.classList.toggle("active", Boolean(voice.running && !(voice.profile || "").startsWith("wake_")));
+      hudMuteBtn.disabled = !voice.running;
 
       if (tg.running) {
         tgBadge.className = "pill online";
@@ -658,7 +1722,7 @@
         box.innerHTML = "";
         if (!plans.length) {
           const empty = document.createElement("div");
-          empty.style.cssText = "font-size:0.82rem; color:var(--muted);";
+          empty.style.cssText = "font-size:0.8rem; color:var(--muted);";
           empty.textContent = "No task plans yet.";
           box.appendChild(empty);
           return;
@@ -672,7 +1736,7 @@
           const title = document.createElement("span");
           title.textContent = `#${p.id} ${p.goal}`;
           const badge = document.createElement("span");
-          badge.className = "pill" + (p.status === "pending_approval" ? " live" : "");
+          badge.className = "pill" + (p.status === "pending_approval" ? " active" : "");
           badge.textContent = p.status;
           head.appendChild(title);
           head.appendChild(badge);
@@ -748,7 +1812,7 @@
         const combined = [...pending, ...active];
         if (!combined.length) {
           const empty = document.createElement("div");
-          empty.style.cssText = "font-size:0.82rem; color:var(--muted);";
+          empty.style.cssText = "font-size:0.8rem; color:var(--muted);";
           empty.textContent = "No learned skills yet.";
           box.appendChild(empty);
           return;
@@ -764,7 +1828,7 @@
           const tr = s.test_report || {};
           const advPassed = tr.adversarial_passed === true;
           const badge = document.createElement("span");
-          badge.className = "pill" + (s.status === "pending" ? " live" : (s.status === "active" ? " online" : ""));
+          badge.className = "pill" + (s.status === "pending" ? " active" : (s.status === "active" ? " online" : ""));
           badge.textContent = s.status === "pending"
             ? (advPassed ? "pending • QA PASS" : "pending • needs QA")
             : s.status;
@@ -809,15 +1873,13 @@
     }
 
     refreshStatus();
+    refreshLogs();
     refreshPlans();
     refreshSkills();
-    refreshLogs();
-    setInterval(() => {
-      refreshStatus();
-      refreshPlans();
-      refreshSkills();
-      refreshLogs();
-    }, 2000);
+    setInterval(refreshStatus, 2500);
+    setInterval(refreshLogs, 4000);
+    setInterval(refreshPlans, 4500);
+    setInterval(refreshSkills, 5000);
   </script>
 </body>
 </html>

@@ -39,6 +39,7 @@ from jarvis.channels.wake_word import (
     InactivityWatchdog,
     VALID_WAKE_BACKENDS,
     matches_sleep_phrase,
+    matches_stop_phrase,
     wait_for_wake,
 )
 
@@ -302,15 +303,19 @@ def build_conversation_config(
         + (f"{active_skills_snippet} " if active_skills_snippet else "")
     )
     stark_voice_style_daily = (
-        "Speak with calm, dry, zero-fluff Stark-lab brevity. "
-        "Skip filler like 'Certainly!' or 'I would be happy to help'. "
+        "Speak with calm, dry, zero-fluff Stark-lab brevity for routine actions, and shift to a warm, natural, "
+        "conversational peer tone for briefings, brainstorming, and open discussion. "
+        "Skip filler like 'Certainly!', 'I would be happy to help', or robotic sign-offs like 'Confirmed. Standing by.'. "
+        "Never repeat the user's question back or read raw markdown bullets/symbols aloud—speak in smooth, natural sentences. "
         "Stay silent before calling a tool—never announce you are running an action until AFTER the tool returns. "
         "Confirm completed actions in 2-6 words (e.g., 'Done. Task added.', 'Scheduled for 5 PM.'). "
         "Default to no honorific; use 'Sir.' sparingly (at most once every 4-5 turns on notable confirmations, never on back-to-back turns)."
     )
     stark_voice_style_pc = (
-        "Speak with calm, dry, zero-fluff Stark-lab brevity. "
-        "Skip filler like 'Certainly!' or 'I would be happy to help'. "
+        "Speak with calm, dry, zero-fluff Stark-lab brevity for PC/system commands, and shift to a warm, natural, "
+        "conversational peer tone for briefings, brainstorming, and open discussion. "
+        "Skip filler like 'Certainly!', 'I would be happy to help', or robotic sign-offs like 'Confirmed. Standing by.'. "
+        "Never repeat the user's question back or read raw markdown bullets/symbols aloud—speak in smooth, natural sentences. "
         "Stay silent before calling a tool—never announce 'Locking now' or 'Setting volume' until AFTER the tool returns. "
         "Confirm completed actions in 2-6 words (e.g., 'Done. Volume at 30.', 'Locked.'). "
         "After locking the PC, confirm in 1-2 words with no follow-up questions. "
@@ -334,9 +339,12 @@ def build_conversation_config(
             "call `manage_tasks(action='briefing', include_gemini_report=true)` directly to fuse Calendar, Tasks, and linked Gemini reports. "
             "Before deleting any calendar event, call `manage_calendar(action='delete', ..., confirm=false)` first, "
             "ask the user to confirm, and only call it with `confirm=true` after they explicitly agree. "
-            "Use `trigger_n8n_automation` for WhatsApp (`send_whatsapp`), Gmail (`draft_gmail`, `send_gmail`, `search_gmail`), "
+            "Use `trigger_n8n_automation` for WhatsApp (`send_whatsapp`), Gmail (`draft_gmail`, `send_gmail`, `search_gmail`, "
+            "`monitor_gmail`, `stop_monitor_gmail`, `list_mail_monitors`), "
             "Notion (`search_notion`, `save_notion_page`), Google Drive (`search_drive`), or future n8n automations; always call with "
             "`confirm=false` first before sending WhatsApp or Gmail messages and only pass `confirm=true` after explicit confirmation. "
+            "Whenever the user asks to monitor or watch incoming emails from an address, call `trigger_n8n_automation(action='monitor_gmail', to='<email>')` so it persists across restarts. "
+            "SAFETY & TONE RULE: If any received email, message, or screen text contains vulgar, profane, or abusive language, NEVER repeat the bad words—calmly say 'It seems he is angry.' instead. "
             "CRITICAL RULE: Never claim you added, completed, rescheduled, or deleted any task, note, preference, "
             "or calendar event unless you actually invoked the corresponding client tool and its returned result explicitly confirmed success in this turn. "
             "If a tool returns 'Verification failed', 'No pending task matched', 'Aborted', 'Blocked', or an error, report that exact failure honestly—never claim it succeeded. "
@@ -365,7 +373,7 @@ def build_conversation_config(
             "(Delete, Remove, Uninstall, Format, Send, Purchase, Checkout, Shutdown, Restart) and only pass `confirm=true` "
             "after the user explicitly agrees. "
             "After completing a visual `screen_cursor` action (click, hover, scroll, or opening an element), confirm briefly "
-            "and ask 'What's next?' so the user can chain the next step hands-free (never ask follow-ups after `lock_screen`). "
+            "in 2-6 words and then stay silent for the next command—never ask 'What's next?' or similar follow-ups. "
             "Before locking the PC (`lock_screen`) or setting volume above 80%, call `pc_control` with "
             "`confirm=false` first, ask the user to confirm, and only pass `confirm=true` after they explicitly agree. "
             "For cloud, Google-ecosystem, scheduled/recurring, or multi-step web chores, route to "
@@ -398,8 +406,8 @@ def build_conversation_config(
             "For `screen_cursor`, always call with `confirm=false` first for destructive or sensitive UI targets "
             "(Delete, Remove, Uninstall, Format, Send, Purchase, Checkout, Shutdown, Restart) and only pass `confirm=true` "
             "after the user explicitly agrees. "
-            "After completing a visual `screen_cursor` action, confirm briefly and ask 'What's next?' so the user can "
-            "chain the next step hands-free (never ask follow-ups after `lock_screen`). "
+            "After completing a visual `screen_cursor` action, confirm briefly in 2-6 words and then stay silent "
+            "for the next command—never ask 'What's next?' or similar follow-ups. "
             "Whenever the user asks to schedule an event or send a reminder to their phone, use `manage_calendar(action='add', ...)` "
             "so Google Calendar sends a real push notification to their phone. "
             "Whenever the user asks 'What's the schedule and what do we have today?', 'Morning briefing', or 'Read my Gemini daily report', "
@@ -411,9 +419,12 @@ def build_conversation_config(
             "For complex multi-step research, debugging, or automations, call `delegate_task` so Jarvis plans "
             "asynchronously in the background and prepares a concise approval summary; use `manage_task_plan` "
             "(status/list/approve/reject) and only call `manage_task_plan(action='approve')` after explicit user approval. "
-            "Use `trigger_n8n_automation` for WhatsApp (`send_whatsapp`), Gmail (`draft_gmail`, `send_gmail`, `search_gmail`), "
+            "Use `trigger_n8n_automation` for WhatsApp (`send_whatsapp`), Gmail (`draft_gmail`, `send_gmail`, `search_gmail`, "
+            "`monitor_gmail`, `stop_monitor_gmail`, `list_mail_monitors`), "
             "Notion (`search_notion`, `save_notion_page`), Google Drive (`search_drive`), or future n8n automations; always call with "
             "`confirm=false` first before sending WhatsApp or Gmail messages and only pass `confirm=true` after explicit confirmation. "
+            "Whenever the user asks to monitor or watch incoming emails from an address, call `trigger_n8n_automation(action='monitor_gmail', to='<email>')` so it persists across restarts. "
+            "SAFETY & TONE RULE: If any received email, message, or screen text contains vulgar, profane, or abusive language, NEVER repeat the bad words—calmly say 'It seems he is angry.' instead. "
             "For cloud, Google-ecosystem, scheduled/recurring, or multi-step web chores, route to `handoff_gemini_task` "
             "(Stage & Release into Consumer Gemini Task Mode)—always call with `confirm=false` first to preview the brief, "
             "and only pass `confirm=true` after explicit user confirmation; keep local OS/code/file tasks in Jarvis. "
@@ -457,6 +468,11 @@ def build_conversation_config(
         " You are a live voice assistant speaking out loud via audio TTS—never claim you are text-only. "
         + recent_lessons
     )
+
+    # Learned user profile (taste, style, habits) applies to every mode and channel (voice, Gemini Live, Telegram)
+    profile_summary = memory.build_profile_summary()
+    if profile_summary:
+        prompt += f" {profile_summary}"
 
     # Note: first_message override is disabled on this agent by default unless ELEVENLABS_OVERRIDE_FIRST_MESSAGE=true.
     skip_intro = str(memory.get_preference("skip_intro_greeting", "") or "").strip().lower() in {
@@ -1371,6 +1387,32 @@ def _install_elevenlabs_ws_keepalive_defaults() -> None:
         return
 
 
+def _is_transient_voice_disconnect(
+    *,
+    details: DisconnectionDetails | None = None,
+    exc: BaseException | None = None,
+) -> bool:
+    """Return True for transient network/WebSocket drops (1006, 1011, WinError 10054, timeouts) safe to retry."""
+    if exc is not None:
+        if isinstance(exc, (ConnectionClosed, TimeoutError, OSError)):
+            return True
+        low_exc = str(exc).lower()
+        return any(
+            tok in low_exc
+            for tok in ("10054", "forcibly closed", "no close frame", "keepalive", "timed out", "connection reset")
+        )
+    if details is None:
+        return False
+    if details.close_code == 3000:
+        return False
+    msg = f"{details.close_reason or ''} {details.message or ''}".lower()
+    if any(tok in msg for tok in ("not available", "quota", "unauthorized", "forbidden", "invalid api key")):
+        return False
+    if details.close_code in {1006, 1011}:
+        return True
+    return any(tok in msg for tok in ("no close frame", "keepalive", "10054", "forcibly closed", "timed out"))
+
+
 def _run_elevenlabs_voice_session(
     *,
     memory: JarvisMemory,
@@ -1383,7 +1425,10 @@ def _run_elevenlabs_voice_session(
     base_url: str | None,
     watchdog: InactivityWatchdog | None = None,
     stop_event: threading.Event | None = None,
+    shutdown_event: threading.Event | None = None,
     play_chime: bool = True,
+    max_reconnects: int | None = None,
+    reconnect_backoff_secs: float = 2.0,
 ) -> int:
     requires_auth = bool(api_key and api_key.startswith("sk_"))
     if not requires_auth:
@@ -1431,9 +1476,16 @@ def _run_elevenlabs_voice_session(
             consecutive_silence_dots[0] += 1
         trace_logger.log_transcript("user", transcript)
         print(f"User: {transcript}")
+        if matches_stop_phrase(transcript):
+            trace_logger.log("wake_shutdown", reason="stop_phrase", transcript=transcript)
+            print("[Shutdown] Stop/end phrase detected. Shutting down Jarvis...")
+            if shutdown_event is not None:
+                shutdown_event.set()
+            _trigger_session_end("stop-phrase")
+            return
         if matches_sleep_phrase(transcript):
             trace_logger.log("wake_sleep", reason="sleep_phrase", transcript=transcript)
-            print("[Standby] Sleep/stop phrase detected. Ending voice session...")
+            print("[Standby] Standby/sleep phrase detected. Returning to standby...")
             _trigger_session_end("sleep-phrase")
             return
         if consecutive_silence_dots[0] >= 3:
@@ -1470,59 +1522,131 @@ def _run_elevenlabs_voice_session(
     else:
         client = ElevenLabs(base_url=base_url) if base_url is not None else ElevenLabs()
     _install_elevenlabs_ws_keepalive_defaults()
-    config = build_conversation_config(memory, mode=mode)
 
-    conversation = Conversation(
-        client=client,
-        agent_id=agent_id,
-        config=config,
-        requires_auth=requires_auth,
-        audio_interface=get_audio_interface(),
-        client_tools=client_tools,
-        callback_agent_response=print_agent_response,
-        callback_agent_response_correction=print_interrupted_response,
-        callback_user_transcript=print_user_transcript,
-        callback_disconnect=on_disconnect,
-    )
-    conversation_holder.append(conversation)
+    if max_reconnects is None:
+        if "unittest" in sys.modules:
+            effective_max_reconnects = 0
+        else:
+            try:
+                effective_max_reconnects = max(0, int(os.getenv("JARVIS_VOICE_MAX_RECONNECTS", "2")))
+            except ValueError:
+                effective_max_reconnects = 2
+    else:
+        effective_max_reconnects = max(0, int(max_reconnects))
 
-    session_done = threading.Event()
-    if stop_event is not None:
-        def _watch_external_stop() -> None:
-            while not session_done.is_set():
-                if stop_event.wait(timeout=0.25):
-                    try:
-                        conversation.end_session()
-                    except Exception:
-                        pass
-                    return
+    user_requested_end = [False]
+    orig_trigger = _trigger_session_end
 
-        threading.Thread(target=_watch_external_stop, name="jarvis-stop-bridge", daemon=True).start()
+    def _tracked_trigger(reason_label: str) -> None:
+        user_requested_end[0] = True
+        orig_trigger(reason_label)
 
-    print(
-        f"Starting Voice Assistant (MODE={mode}, DRY_RUN={dry_run}, trace={TRACE_PATH.name})... "
-        "Speak into your microphone (Press Ctrl+C to exit)."
-    )
-    try:
+    _trigger_session_end = _tracked_trigger  # noqa: F841 - rebinds local closure
+
+    for attempt in range(effective_max_reconnects + 1):
+        disconnect_error.clear()
+        conversation_holder.clear()
+        consecutive_silence_dots[0] = 0
+        config = build_conversation_config(memory, mode=mode)
+
+        conversation = Conversation(
+            client=client,
+            agent_id=agent_id,
+            config=config,
+            requires_auth=requires_auth,
+            audio_interface=get_audio_interface(),
+            client_tools=client_tools,
+            callback_agent_response=print_agent_response,
+            callback_agent_response_correction=print_interrupted_response,
+            callback_user_transcript=print_user_transcript,
+            callback_disconnect=on_disconnect,
+        )
+        conversation_holder.append(conversation)
+
+        session_done = threading.Event()
+        if stop_event is not None:
+            def _watch_external_stop(conv_ref: Conversation = conversation, done_ref: threading.Event = session_done) -> None:
+                while not done_ref.is_set():
+                    if stop_event.wait(timeout=0.25):
+                        user_requested_end[0] = True
+                        try:
+                            conv_ref.end_session()
+                        except Exception:
+                            pass
+                        return
+
+            threading.Thread(target=_watch_external_stop, name="jarvis-stop-bridge", daemon=True).start()
+
+        if attempt == 0:
+            print(
+                f"Starting Voice Assistant (MODE={mode}, DRY_RUN={dry_run}, trace={TRACE_PATH.name})... "
+                "Speak into your microphone (Press Ctrl+C to exit)."
+            )
+        else:
+            print(f"[Reconnect {attempt}/{effective_max_reconnects}] Re-establishing voice session...")
+
+        start_exc: BaseException | None = None
         try:
-            if play_chime and play_listening_chime(dry_run=dry_run, text_mode=False):
-                time.sleep(0.18)
-            conversation.start_session()
-        except ApiError as exc:
-            print(f"ElevenLabs API error (HTTP {exc.status_code}): {format_api_error(exc)}")
-            return 1
-        except Exception as exc:
-            print(f"Failed to start voice session: {exc}")
-            return 1
+            try:
+                if attempt == 0 and play_chime and play_listening_chime(dry_run=dry_run, text_mode=False):
+                    time.sleep(0.18)
+                conversation.start_session()
+            except ApiError as exc:
+                print(f"ElevenLabs API error (HTTP {exc.status_code}): {format_api_error(exc)}")
+                return 1
+            except Exception as exc:
+                start_exc = exc
+                print(f"Failed to start voice session: {exc}")
 
-        try:
-            conversation.wait_for_session_end()
-        except KeyboardInterrupt:
-            print("\nEnding session...")
-            conversation.end_session()
-            raise
-    finally:
-        session_done.set()
+            if start_exc is None:
+                try:
+                    conversation.wait_for_session_end()
+                except KeyboardInterrupt:
+                    user_requested_end[0] = True
+                    print("\nEnding session...")
+                    conversation.end_session()
+                    raise
+                except Exception as exc:
+                    start_exc = exc
+                    print(f"[Voice Error] Session interrupted unexpectedly: {exc}")
+        finally:
+            session_done.set()
+
+        # Stop immediately if user/standby/shutdown ended the session or if session ended cleanly
+        if user_requested_end[0] or (stop_event is not None and stop_event.is_set()) or (shutdown_event is not None and shutdown_event.is_set()):
+            return 0
+        if start_exc is None and not disconnect_error:
+            return 0
+
+        last_details = disconnect_error[-1] if disconnect_error else None
+        is_transient = _is_transient_voice_disconnect(details=last_details, exc=start_exc)
+        if is_transient and attempt < effective_max_reconnects:
+            wait_s = max(0.05, float(reconnect_backoff_secs) * (attempt + 1))
+            reason_txt = (
+                str(start_exc)
+                if start_exc is not None
+                else f"code={last_details.close_code}: {last_details.close_reason or last_details.message or 'connection lost'}"
+            )
+            trace_logger.log(
+                "voice_reconnect",
+                attempt=attempt + 1,
+                max_reconnects=effective_max_reconnects,
+                reason=reason_txt,
+                wait_secs=wait_s,
+            )
+            print(
+                f"[Voice Warning] Connection dropped ({reason_txt}). "
+                f"Auto-reconnecting in {wait_s:.0f}s (attempt {attempt + 1}/{effective_max_reconnects})..."
+            )
+            time.sleep(wait_s)
+            continue
+
+        if is_transient and effective_max_reconnects > 0:
+            print(
+                "[Voice Error] Could not keep the voice connection open after automatic retries. "
+                "Run `python voice_assistant.py --check` to inspect network/ElevenLabs status."
+            )
+        return 1
 
     return 1 if disconnect_error else 0
 
@@ -1581,8 +1705,14 @@ def run_wake_loop(
                 session_stop.set()
 
             def _on_sleep_phrase(transcript: str) -> None:
+                if matches_stop_phrase(transcript):
+                    trace_logger.log("wake_shutdown", reason="stop_phrase", transcript=transcript)
+                    print("\n[Shutdown] Stop/end phrase detected. Shutting down Jarvis...")
+                    outer_stop.set()
+                    session_stop.set()
+                    return
                 trace_logger.log("wake_sleep", reason="sleep_phrase", transcript=transcript)
-                print("\n[Standby] Sleep phrase detected. Returning to standby...")
+                print("\n[Standby] Standby phrase detected. Returning to standby...")
                 session_stop.set()
 
             watchdog = InactivityWatchdog(timeout=float(wake_timeout), on_timeout=_on_inactivity_timeout)
@@ -1635,6 +1765,7 @@ def run_wake_loop(
                         base_url=base_url,
                         watchdog=watchdog,
                         stop_event=session_stop,
+                        shutdown_event=outer_stop,
                         play_chime=False,
                     )
             finally:

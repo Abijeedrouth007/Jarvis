@@ -104,6 +104,7 @@ END;
 """
 
 _TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+PROFILE_PREFIX = "profile."
 
 
 class JarvisMemory:
@@ -605,7 +606,12 @@ class JarvisMemory:
                 (max(0, int(max_notes)),),
             ).fetchall()
 
-        prefs = {str(r["key"]): str(r["value"]) for r in pref_rows}
+        # profile.* keys are rendered separately by build_profile_summary() (injected in every mode)
+        prefs = {
+            str(r["key"]): str(r["value"])
+            for r in pref_rows
+            if not str(r["key"]).startswith(PROFILE_PREFIX)
+        }
         open_tasks = [self._row_to_task(r) for r in task_rows]
         recent_notes = [self._row_to_note(r) for r in reversed(note_rows)]
 
@@ -631,6 +637,24 @@ class JarvisMemory:
             lines.append("Saved notes: none saved yet.")
 
         return " ".join(lines)
+
+    def build_profile_summary(self) -> str:
+        """Compact 'who the user is' block built from profile.* preferences (shared by all modes)."""
+        prefs = self.get_all_preferences()
+        items = [
+            (k[len(PROFILE_PREFIX):].replace("_", " "), v.strip())
+            for k, v in prefs.items()
+            if k.startswith(PROFILE_PREFIX)
+            and not k.startswith(f"{PROFILE_PREFIX}_meta_")
+            and v.strip()
+        ]
+        if not items:
+            return ""
+        body = " ".join(f"[{label}] {value}" for label, value in items)
+        return (
+            "USER PROFILE (learned from past conversations - follow these preferences closely): "
+            f"{body}"
+        )
 
     def build_pc_context_summary(self) -> str:
         """Compact prompt context for --mode pc containing only PC shortcut preferences."""

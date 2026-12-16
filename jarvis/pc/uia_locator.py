@@ -198,6 +198,16 @@ _PHRASE_SYNONYMS: tuple[tuple[tuple[str, ...], frozenset[str], frozenset[str]], 
         frozenset({"Button"}),
         frozenset({"start"}),
     ),
+    (
+        ("submit button", "send button", "submit", "send message", "send prompt"),
+        frozenset({"Button"}),
+        frozenset({"submit", "send", "run", "enter"}),
+    ),
+    (
+        ("text box", "text area", "prompt box", "input box", "message box", "chat input"),
+        frozenset({"Edit", "Document"}),
+        frozenset({"message", "prompt", "chat", "input", "ask", "type", "search"}),
+    ),
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")

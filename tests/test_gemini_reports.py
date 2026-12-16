@@ -21,6 +21,7 @@ from jarvis.integrations import gemini_reports as reports_mod
 from jarvis.integrations.gemini_reports import (
     build_daily_briefing,
     collect_gemini_reports_section,
+    extract_latest_report_section,
     fetch_gemini_report,
     summarize_untrusted_report,
 )
@@ -338,6 +339,127 @@ class TestGeminiReportsAndUnifiedBriefing(unittest.TestCase):
                 self.assertIn("Invalid report_target", bad_res)
             finally:
                 pc_tools.stop()
+
+    def test_extract_latest_report_section_multi_day_dividers_and_headings(self) -> None:
+        # 1. Prepended rolling doc separated by |---| divider
+        rolling_pipe = (
+            "\ufeffWeekday Morning Brief\n"
+            "# Wednesday, December 16, 2026\n"
+            "- 10:00 AM Architecture review.\n"
+            "- Ship top-date slicer PR.\n"
+            "|---|\n"
+            "# Tuesday, December 15, 2026\n"
+            "- Yesterday's exam at 2:00 PM.\n"
+            "- Old meeting notes.\n"
+        )
+        sliced, iso_date = extract_latest_report_section(rolling_pipe)
+        self.assertEqual(iso_date, "2026-12-16")
+        self.assertIn("Architecture review", sliced)
+        self.assertIn("Ship top-date slicer PR", sliced)
+        self.assertNotIn("Yesterday's exam", sliced)
+        self.assertNotIn("Tuesday, December 15, 2026", sliced)
+
+        # 2. Prepended rolling doc separated only by a second ISO date heading (no divider)
+        rolling_iso = (
+            "## 2026-12-16\n"
+            "- Today's standup moved to 11 AM.\n"
+            "## 2026-12-15\n"
+            "- Yesterday's invoice follow-up.\n"
+        )
+        sliced_iso, iso_date2 = extract_latest_report_section(rolling_iso)
+        self.assertEqual(iso_date2, "2026-12-16")
+        self.assertIn("Today's standup moved to 11 AM", sliced_iso)
+        self.assertNotIn("Yesterday's invoice follow-up", sliced_iso)
+
+        # 3. Prepended rolling doc separated by --- / ___ divider with Month DD, YYYY heading
+        rolling_dash = (
+            "December 16, 2026\n"
+            "- Morning workout at 7 AM.\n"
+            "___\n"
+            "December 15, 2026\n"
+            "- Yesterday's dentist appointment.\n"
+        )
+        sliced_dash, iso_date3 = extract_latest_report_section(rolling_dash)
+        self.assertEqual(iso_date3, "2026-12-16")
+        self.assertIn("Morning workout at 7 AM", sliced_dash)
+        self.assertNotIn("dentist appointment", sliced_dash)
+
+        # 4. Single-day doc without date headers or dividers falls back safely
+        single_day = "Morning Digest\n- All systems nominal.\n- Deploy v3 after lunch.\n"
+        sliced_single, iso_single = extract_latest_report_section(single_day)
+        self.assertIsNone(iso_single)
+        self.assertIn("All systems nominal", sliced_single)
+        self.assertIn("Deploy v3 after lunch", sliced_single)
+
+    def test_header_date_mismatch_flags_stale_even_when_modified_today(self) -> None:
+        now = datetime(2026, 12, 16, 9, 0, 0, tzinfo=timezone.utc)
+        touched_today_drive = _make_fake_drive_client(
+            files_list=[
+                {
+                    "id": "doc_touched_today_789",
+                    "name": "Weekday Morning Brief",
+                    "modifiedTime": "2026-12-16T08:45:00.000Z",  # Modified today!
+                    "mimeType": "application/vnd.google-apps.document",
+                }
+            ],
+            exported_text=(
+                "# Tuesday, December 15, 2026\n"
+                "- Yesterday's exam at 2:00 PM.\n"
+                "---\n"
+                "# Monday, December 14, 2026\n"
+                "- Older Monday item.\n"
+            ).encode("utf-8"),
+        )
+        fetched = fetch_gemini_report(
+            "gdoc:Weekday Morning Brief",
+            drive_client=touched_today_drive,
+            clock=lambda: now,
+        )
+        self.assertEqual(fetched.freshness, "stale")
+        self.assertEqual(fetched.freshness_date, "2026-12-15")
+        self.assertIn("Yesterday's exam", fetched.text_redacted)
+        self.assertNotIn("Older Monday item", fetched.text_redacted)
+
+    def test_carryover_deduplication_and_sensitive_hint_scrubbing(self) -> None:
+        raw_text = (
+            "# Wednesday, December 16, 2026\n"
+            "- Team design review at 11:00 AM.\n"
+            "- HDFC Bank statement password format is first 4 letters of your name and DOB.\n"
+            "- Unsent Gmail draft to recruiter regarding interview dates.\n"
+            "- Old draft email to landlord about lease renewal.\n"
+            "- Pending Gmail draft to client with Q4 deck.\n"
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            offline = summarize_untrusted_report(raw_text)
+
+        self.assertIn("Team design review at 11:00 AM", offline)
+        self.assertNotIn("password format", offline.lower())
+        self.assertNotIn("first 4 letters", offline.lower())
+        self.assertIn("3 pending email drafts carried over", offline)
+        self.assertNotIn("recruiter", offline.lower())
+        self.assertNotIn("landlord", offline.lower())
+
+        # Verify LLM prompt includes carry-over and sensitive-hint hygiene while enforcing tools=[]
+        captured: list[dict] = []
+
+        class _FakeResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {"candidates": [{"content": {"parts": [{"text": "- Design review at 11 AM."}]}}]}
+
+        def fake_post(_url: str, *, headers=None, json=None, timeout=None):
+            captured.append(json)
+            return _FakeResp()
+
+        with patch.object(reports_mod.requests, "post", side_effect=fake_post):
+            summarize_untrusted_report(raw_text, api_key="fake_key_for_test")
+
+        self.assertEqual(captured[0].get("tools"), [])
+        sent_prompt = captured[0]["contents"][0]["parts"][0]["text"].lower()
+        self.assertIn("carry-over", sent_prompt)
+        self.assertIn("password-format hints", sent_prompt)
 
 
 if __name__ == "__main__":

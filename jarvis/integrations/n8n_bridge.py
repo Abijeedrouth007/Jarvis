@@ -310,6 +310,8 @@ def trigger_n8n_automation(
     if normalized_action == "save_notion_page":
         return f"Done. Saved Notion page '{body['title']}' via n8n."
     if normalized_action in {"search_gmail", "search_notion", "search_drive"}:
+        from jarvis.core.content_safety import sanitize_external_message
+
         result_obj = data.get("result")
         if isinstance(result_obj, list):
             items: list[str] = []
@@ -323,8 +325,12 @@ def trigger_n8n_automation(
                         or row.get("snippet")
                         or row.get("id")
                     )
+                    snippet = str(row.get("snippet") or row.get("body") or "").strip()
+                    sender = str(row.get("from") or row.get("sender") or "").strip()
                     if label:
-                        items.append(str(label).strip())
+                        combined = f"{label} {snippet}".strip()
+                        safe_text = sanitize_external_message(combined, sender=sender)
+                        items.append(safe_text if "angry" in safe_text.lower() else sanitize_external_message(str(label).strip(), sender=sender))
             if items:
                 return f"Found {len(items)} result(s) for '{body.get('query', '')}': " + "; ".join(items) + "."
             return f"No matching results found in {normalized_action.replace('search_', '')} for '{body.get('query', '')}'."
@@ -336,8 +342,13 @@ def trigger_n8n_automation(
                 or result_obj.get("title")
                 or result_obj.get("snippet")
             )
+            snippet = str(result_obj.get("snippet") or result_obj.get("body") or "").strip()
+            sender = str(result_obj.get("from") or result_obj.get("sender") or "").strip()
             if label:
-                return f"Top match for '{body.get('query', '')}': {str(label).strip()}."
+                combined = f"{label} {snippet}".strip()
+                safe_text = sanitize_external_message(combined, sender=sender)
+                display = safe_text if "angry" in safe_text.lower() else sanitize_external_message(str(label).strip(), sender=sender)
+                return f"Top match for '{body.get('query', '')}': {display}."
             return f"No matching results found in {normalized_action.replace('search_', '')} for '{body.get('query', '')}'."
         return f"No matching results found in {normalized_action.replace('search_', '')} for '{body.get('query', '')}'."
 

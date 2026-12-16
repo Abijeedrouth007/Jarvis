@@ -65,6 +65,28 @@ class TestJarvisMemory(unittest.TestCase):
             self.assertIn("Review Jarvis plan (18:00)", summary)
             self.assertIn("Prefers concise spoken replies", summary)
 
+    def test_profile_summary_injected_in_every_mode_and_not_duplicated(self) -> None:
+        from voice_assistant import build_conversation_config
+
+        self.memory.set_preference("city", "Hyderabad")
+        self.memory.set_preference("profile.languages", "English, Marathi, Hindi")
+        self.memory.set_preference("profile.dislikes", "Never say 'What's next?'")
+
+        profile = self.memory.build_profile_summary()
+        self.assertIn("USER PROFILE", profile)
+        self.assertIn("[languages] English, Marathi, Hindi", profile)
+
+        # profile.* must not be duplicated in the generic preferences line
+        ctx = self.memory.build_context_summary()
+        self.assertIn("Hyderabad", ctx)
+        self.assertNotIn("profile.languages", ctx)
+
+        for mode in ("all", "daily", "pc"):
+            cfg = build_conversation_config(self.memory, mode=mode)
+            prompt = cfg.conversation_config_override["agent"]["prompt"]["prompt"]
+            self.assertIn("[languages] English, Marathi, Hindi", prompt, msg=mode)
+            self.assertEqual(prompt.count("USER PROFILE"), 1, msg=mode)
+
 
 class TestClientTools(unittest.TestCase):
     def setUp(self) -> None:

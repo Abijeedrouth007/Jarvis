@@ -403,7 +403,7 @@ class TestScreenCursor(unittest.TestCase):
             window_reader=lambda: next(windows),
             settle_secs=0.0,
         )
-        self.assertEqual(result, "Double-clicked 'Projects' — File Explorer opened. What's next?")
+        self.assertEqual(result, "Double-clicked 'Projects' — File Explorer opened.")
         mover.assert_called_once_with(150, 240)
         clicker.assert_called_once_with("double_click")
 

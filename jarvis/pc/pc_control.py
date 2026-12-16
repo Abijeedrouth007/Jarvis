@@ -70,16 +70,40 @@ BUILTIN_APPS: dict[str, list[str]] = {
         r"%LOCALAPPDATA%\Microsoft\WindowsApps\Spotify.exe",
         "Spotify.exe",
     ],
+    "antigravity": [
+        r"%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe",
+        r"%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe",
+        r"%LOCALAPPDATA%\Programs\Antigravity IDE\Antigravity IDE.exe",
+        r"C:\Program Files\Antigravity\Antigravity.exe",
+        "Antigravity.exe",
+    ],
+    "antigravity_ide": [
+        r"%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe",
+        r"%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe",
+        r"%LOCALAPPDATA%\Programs\Antigravity IDE\Antigravity IDE.exe",
+        r"C:\Program Files\Antigravity\Antigravity.exe",
+        "Antigravity.exe",
+    ],
 }
 
 # Built-in allowlisted folders
 def _builtin_folders() -> dict[str, Path]:
     home = Path.home()
+
+    def _pick_known_folder(name: str) -> Path:
+        direct = home / name
+        if direct.is_dir():
+            return direct
+        onedrive = home / "OneDrive" / name
+        if onedrive.is_dir():
+            return onedrive
+        return direct
+
     return {
-        "desktop": home / "Desktop",
-        "documents": home / "Documents",
-        "downloads": home / "Downloads",
-        "pictures": home / "Pictures",
+        "desktop": _pick_known_folder("Desktop"),
+        "documents": _pick_known_folder("Documents"),
+        "downloads": _pick_known_folder("Downloads"),
+        "pictures": _pick_known_folder("Pictures"),
         "jarvis": Path(__file__).resolve().parents[2],
     }
 
@@ -98,6 +122,7 @@ BUILTIN_WEBSITES: dict[str, str] = {
     "linkedin": "https://www.linkedin.com/feed/foryou/",
     "elevenlabs": "https://elevenlabs.io",
     "wikipedia": "https://en.wikipedia.org",
+    "my_finance": "https://www.google.com/finance/portfolio/120f5cf3-19b6-4bb2-9033-e683906de557?new=1",
 }
 
 BUILTIN_SEARCH_TEMPLATES: dict[str, str] = {
@@ -160,7 +185,7 @@ def _validate_app_executable(
     allow_lnk: bool = True,
 ) -> Path | None:
     """Resolve and validate an executable path (.exe or .lnk) with zero shell execution."""
-    cleaned = raw_target.strip()
+    cleaned = raw_target.strip().strip('"').strip("'").strip()
     if not cleaned:
         return None
     if allow_env_template:
@@ -175,6 +200,29 @@ def _validate_app_executable(
         if resolved.name.lower() in _BLOCKED_EXECUTABLES:
             return None
         return resolved
+
+    # If the user saved an app's install folder (e.g. ...\Programs\antigravity),
+    # safely resolve a matching top-level non-blocked .exe inside that directory.
+    if candidate.is_dir():
+        try:
+            dir_resolved = candidate.resolve()
+            dir_stem = dir_resolved.name.lower().replace(" ", "").replace("_", "").replace("-", "")
+            exe_files = sorted(
+                p.resolve()
+                for p in dir_resolved.iterdir()
+                if p.is_file()
+                and p.suffix.lower() == ".exe"
+                and p.name.lower() not in _BLOCKED_EXECUTABLES
+                and not p.name.lower().startswith(("unins", "update", "setup", "install"))
+            )
+            for exe in exe_files:
+                exe_stem = exe.stem.lower().replace(" ", "").replace("_", "").replace("-", "")
+                if exe_stem == dir_stem or (dir_stem and dir_stem in exe_stem):
+                    return exe
+            if len(exe_files) == 1:
+                return exe_files[0]
+        except OSError:
+            return None
 
     # Allow bare executable name lookup via PATH (e.g. notepad.exe, calc.exe)
     if candidate.name == cleaned and candidate.suffix.lower() == ".exe":
@@ -568,16 +616,24 @@ def _resolve_app(
     if not key:
         return None, None, available
 
+    if key in custom:
+        resolved = _validate_app_executable(custom[key], allow_env_template=False, allow_lnk=False)
+        if resolved is not None:
+            return key, resolved, available
+        # If a stale/typo custom override fails validation, fall back to built-in candidates when available
+        if key in BUILTIN_APPS:
+            for candidate in BUILTIN_APPS[key]:
+                fallback = _validate_app_executable(candidate, allow_env_template=True, allow_lnk=True)
+                if fallback is not None:
+                    return key, fallback, available
+        return key, None, available
+
     if key in BUILTIN_APPS:
         for candidate in BUILTIN_APPS[key]:
             resolved = _validate_app_executable(candidate, allow_env_template=True, allow_lnk=True)
             if resolved is not None:
                 return key, resolved, available
         return key, None, available
-
-    if key in custom:
-        resolved = _validate_app_executable(custom[key], allow_env_template=False, allow_lnk=False)
-        return key, resolved, available
 
     return None, None, available
 
@@ -1308,6 +1364,8 @@ def pc_control(
 
         def _run_browser_key() -> str:
             effective_hotkey_sender(vk_key)
+            if hotkey_sender is None and normalized in {"copy", "copy_selection"}:
+                time.sleep(0.06)
             return done_msg
 
         return _execute_guarded(

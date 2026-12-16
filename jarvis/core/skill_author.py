@@ -353,7 +353,7 @@ class SkillAuthor:
             temperature=0.2,
             max_tokens=2600,
             json_mode=True,
-            timeout_budget=30.0,
+            timeout_budget=55.0,
         )
         payload = _extract_json_object(resp.text)
 
@@ -521,7 +521,7 @@ class SkillAuthor:
                     temperature=0.1,
                     max_tokens=2600,
                     json_mode=True,
-                    timeout_budget=25.0,
+                    timeout_budget=40.0,
                 )
                 repaired = _extract_json_object(repair_resp.text)
                 skill_code = str(repaired.get("skill_code") or skill_code).strip()

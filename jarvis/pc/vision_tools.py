@@ -37,7 +37,11 @@ def _is_sensitive_screen_context(window_ctx: str) -> bool:
 
 GEMINI_MODEL = "gemini-3.5-flash"
 DEFAULT_CURSOR_MODEL = "gemini-3.5-flash-lite"
-GEMINI_FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite",)
+GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-flash-latest",
+)
 GEMINI_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 )
@@ -85,6 +89,8 @@ _PROCESS_APP_HINTS: dict[str, str] = {
     "code.exe": "vscode",
     "code - insiders.exe": "vscode",
     "codium.exe": "vscode",
+    "antigravity.exe": "antigravity",
+    "antigravity ide.exe": "antigravity",
     "chrome.exe": "chrome",
     "msedge.exe": "edge",
     "windowsterminal.exe": "terminal",
@@ -104,6 +110,7 @@ _PROCESS_APP_HINTS: dict[str, str] = {
 
 _APP_HINT_LABELS: dict[str, str] = {
     "vscode": "VS Code",
+    "antigravity": "Antigravity",
     "chrome": "Chrome",
     "edge": "Edge",
     "terminal": "Terminal",
@@ -171,6 +178,8 @@ def _infer_app_hint(process: str, title: str = "") -> str:
         return _PROCESS_APP_HINTS[proc_lower]
 
     title_lower = title.lower() if title else ""
+    if "antigravity" in title_lower:
+        return "antigravity"
     if "visual studio code" in title_lower:
         return "vscode"
     if "google chrome" in title_lower:
@@ -323,7 +332,13 @@ def _read_windows_clipboard() -> str:
     kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
     kernel32.GlobalUnlock.restype = wintypes.BOOL
 
-    if not user32.OpenClipboard(None):
+    opened = False
+    for _ in range(8):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.025)
+    if not opened:
         return ""
 
     try:
@@ -375,11 +390,11 @@ def write_windows_clipboard(text: str) -> None:
     byte_len = len(encoded)
 
     opened = False
-    for _ in range(5):
+    for _ in range(10):
         if user32.OpenClipboard(None):
             opened = True
             break
-        time.sleep(0.03)
+        time.sleep(0.04)
     if not opened:
         raise RuntimeError("Could not open Windows clipboard (locked by another app).")
 
@@ -803,11 +818,13 @@ def _call_gemini(
     primary_model = (model_override or "").strip() or _resolve_vision_model()
     models_to_try = tuple(dict.fromkeys((primary_model, *GEMINI_FALLBACK_MODELS)))
     last_err: str | None = None
+    deadline = time.monotonic() + max(4.0, float(timeout) * 1.6)
     for idx, model_name in enumerate(models_to_try):
         is_last = idx == len(models_to_try) - 1
-        primary_cap = 14.0 if float(timeout) >= 16.0 else 10.0
-        fallback_cap = 12.0 if float(timeout) >= 16.0 else 10.0
-        attempt_timeout = min(float(timeout), primary_cap if idx == 0 else fallback_cap) if not is_last else min(float(timeout), fallback_cap)
+        remaining = max(3.0, deadline - time.monotonic())
+        primary_cap = 16.0 if float(timeout) >= 16.0 else 12.0
+        fallback_cap = 14.0 if float(timeout) >= 16.0 else 11.0
+        attempt_timeout = min(float(timeout), remaining, primary_cap if idx == 0 else fallback_cap)
         endpoint = GEMINI_ENDPOINT if model_name == GEMINI_MODEL else _gemini_endpoint(model_name)
         gen_config: dict[str, Any] = {
             "temperature": 0.2,
@@ -840,7 +857,7 @@ def _call_gemini(
             if status == 429:
                 return None, "Gemini quota limit reached (429)"
             last_err = f"Gemini HTTP error ({status or exc})"
-            if status == 503 and not is_last:
+            if status in {500, 502, 503, 504} and not is_last:
                 continue
             return None, last_err
         except requests.Timeout as exc:
@@ -849,7 +866,10 @@ def _call_gemini(
                 continue
             return None, last_err
         except requests.RequestException as exc:
-            return None, f"network error: {exc}"
+            last_err = f"network error: {exc}"
+            if not is_last:
+                continue
+            return None, last_err
         except ValueError:
             return None, "invalid JSON response from Gemini"
 
@@ -1035,7 +1055,30 @@ def ask_screen(
         return (
             "I captured your screen, but I can't analyze it because GEMINI_API_KEY is not configured."
         )
-    return f"I captured your screen, but couldn't analyze it with Gemini right now ({gemini_err})."
+    local_hint = ""
+    try:
+        bits: list[str] = []
+        if window_ctx:
+            bits.append(f"Active window: {window_ctx}")
+        if screen_capturer is None:
+            from jarvis.pc.ui_monitor import get_default_ui_observer
+
+            snap = get_default_ui_observer().refresh_now(force=False)
+            if snap and not snap.sensitive_skipped and snap.elements:
+                names = []
+                for el in snap.elements:
+                    n = str(el.name or "").strip()
+                    if n and n not in names:
+                        names.append(n)
+                    if len(names) >= 8:
+                        break
+                if names:
+                    bits.append("Visible UI controls: " + ", ".join(names))
+        if bits:
+            local_hint = " Local UI snapshot (0 API calls): " + " | ".join(bits) + "."
+    except Exception:
+        local_hint = ""
+    return f"I captured your screen, but couldn't analyze it with Gemini right now ({gemini_err}).{local_hint}"
 
 
 def _strip_json_fences(raw_text: str) -> str:

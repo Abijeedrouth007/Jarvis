@@ -476,13 +476,19 @@ class TestSkillEngine(unittest.TestCase):
         self.assertEqual(sent_vks, [0x41])
 
     def test_stop_jarvis_sleep_phrases_save_screenshot_and_task_verification(self) -> None:
-        from jarvis.channels.wake_word import matches_sleep_phrase
+        from jarvis.channels.wake_word import matches_sleep_phrase, matches_stop_phrase
         from jarvis.pc.vision_tools import ask_screen
 
-        # 1. Stop Jarvis phrases reliably trigger runtime session exit
-        self.assertTrue(matches_sleep_phrase("Could you stop the Jarvis?"))
-        self.assertTrue(matches_sleep_phrase("stop Jarvis"))
-        self.assertTrue(matches_sleep_phrase("shut down jarvis"))
+        # 1. Standby vs full stop phrases are cleanly separated
+        self.assertTrue(matches_sleep_phrase("Jarvis, standby."))
+        self.assertTrue(matches_sleep_phrase("go to sleep"))
+        self.assertFalse(matches_stop_phrase("Jarvis, standby."))
+
+        self.assertTrue(matches_stop_phrase("Could you stop the Jarvis?"))
+        self.assertTrue(matches_stop_phrase("stop Jarvis"))
+        self.assertTrue(matches_stop_phrase("Jarvis end"))
+        self.assertTrue(matches_stop_phrase("shut down jarvis"))
+        self.assertFalse(matches_sleep_phrase("stop Jarvis"))
 
         # 2. ask_screen(save_only=True) saves screenshot directly with 0 Gemini calls
         self.assertIn("[DRY RUN]", ask_screen(save_only=True, dry_run=True))

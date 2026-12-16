@@ -497,7 +497,13 @@ def create_client_tools(
         target = str(parameters.get("target") or "").strip()
         action = str(parameters.get("action", "click") or "click").strip() or "click"
         confirm = _safe_bool(parameters.get("confirm"), default=False)
-        text = str(parameters.get("text") or "").strip()
+        text = str(
+            parameters.get("text")
+            or parameters.get("content")
+            or parameters.get("prompt")
+            or parameters.get("message")
+            or ""
+        ).strip()
         refine = _safe_bool(parameters.get("refine"), default=False)
         press_enter = _safe_bool(parameters.get("press_enter"), default=False)
         raw_x = parameters.get("x")
@@ -506,7 +512,7 @@ def create_client_tools(
         coord_y = int(raw_y) if isinstance(raw_y, (int, float)) and not isinstance(raw_y, bool) else None
         print(
             f"[Tool] screen_cursor(target={target!r}, action={action!r}, "
-            f"refine={refine}, press_enter={press_enter}, confirm={confirm}, dry_run={effective_dry_run})"
+            f"text_len={len(text)}, refine={refine}, press_enter={press_enter}, confirm={confirm}, dry_run={effective_dry_run})"
         )
         kwargs: dict[str, Any] = {
             "target": target,
@@ -649,6 +655,26 @@ def create_client_tools(
             f"[Tool] trigger_n8n_automation(action={action!r}, to={to!r}, query={query!r}, "
             f"confirm={confirm}, dry_run={effective_dry_run})"
         )
+        act_lower = action.lower().replace("-", "_").replace(" ", "_")
+        if act_lower in {"monitor_gmail", "watch_gmail"}:
+            from jarvis.core.mail_monitor import add_mail_watcher
+
+            target_email = to or query
+            _ok, msg = add_mail_watcher(memory, target_email)
+            return msg
+        if act_lower in {"stop_monitor_gmail", "unwatch_gmail"}:
+            from jarvis.core.mail_monitor import remove_mail_watcher
+
+            target_email = to or query
+            _ok, msg = remove_mail_watcher(memory, target_email)
+            return msg
+        if act_lower in {"list_mail_monitors", "list_gmail_monitors"}:
+            from jarvis.core.mail_monitor import list_mail_watchers
+
+            watchers = list_mail_watchers(memory)
+            if not watchers:
+                return "No email addresses are currently being monitored."
+            return "Persistently monitoring incoming emails from: " + ", ".join(watchers) + "."
         return run_n8n_automation(
             action=action,
             to=to,

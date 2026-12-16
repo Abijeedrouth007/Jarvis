@@ -11,7 +11,7 @@ from typing import Any, Callable
 from jarvis.core.audio_cues import play_listening_chime
 from jarvis.core.trace import TraceLogger
 from jarvis.pc.vision_tools import capture_screen_jpeg
-from jarvis.channels.wake_word import matches_sleep_phrase
+from jarvis.channels.wake_word import matches_sleep_phrase, matches_stop_phrase
 
 DEFAULT_GEMINI_LIVE_MODEL = "gemini-4-live"
 DEFAULT_GEMINI_LIVE_VOICE = "Charon"
@@ -660,6 +660,7 @@ class LiveSessionRunner:
         screen_fps: float = DEFAULT_SCREEN_FPS,
         watchdog: Any | None = None,
         sleep_callback: Callable[[str], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.client_tools = client_tools
         self.audio_bridge = audio_bridge
@@ -669,6 +670,7 @@ class LiveSessionRunner:
         self.screen_interval = max(1.0, 1.0 / max(0.1, float(screen_fps)))
         self.watchdog = watchdog
         self.sleep_callback = sleep_callback
+        self.stop_event = stop_event
         self._tool_call_pending = False
         self.latest_resumption_handle: str | None = None
         self._user_tx_buf: list[str] = []
@@ -683,8 +685,11 @@ class LiveSessionRunner:
                 self.trace_logger.log_transcript("user", text)
             if self.watchdog is not None:
                 self.watchdog.touch()
-            if self.sleep_callback is not None and matches_sleep_phrase(text):
-                self.sleep_callback(text)
+            if matches_stop_phrase(text) or matches_sleep_phrase(text):
+                if self.sleep_callback is not None:
+                    self.sleep_callback(text)
+                elif self.stop_event is not None:
+                    self.stop_event.set()
             toggle = self.screen_watch.handle_transcript(text)
             if toggle == "started":
                 print("[Screen Watch] ON (<=1 FPS, auto-off in 90s; say 'stop watching' to end).")
@@ -846,6 +851,7 @@ async def _run_live_session_async(
         screen_watch=screen_watch,
         watchdog=watchdog,
         sleep_callback=sleep_callback,
+        stop_event=stop_event,
     )
 
     loop = asyncio.get_running_loop()

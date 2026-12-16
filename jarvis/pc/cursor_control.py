@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from jarvis.pc.shortcut_registry import send_key_combo
 from jarvis.pc.uia_locator import locate_uia_target
+from jarvis.pc.ui_monitor import get_default_ui_observer
 from jarvis.pc.vision_tools import (
     _APP_HINT_LABELS,
     WindowReader,
@@ -507,16 +508,25 @@ def screen_cursor(
                     preview = " ".join(final_text.split())[:100]
                     return f"[DRY RUN] Would copy to clipboard and paste '{preview}' into the focused field{enter_note}."
                 return f"[DRY RUN] Would paste clipboard contents into the focused field{enter_note}."
+            if normalized == "type" and not final_text:
+                return "Cannot type because no 'text' parameter was provided. Pass text='...' to write to clipboard and paste."
             if final_text:
                 effective_clipboard_writer(final_text)
+                if settle_secs > 0:
+                    time.sleep(min(0.05, settle_secs))
             effective_combo_sender(("ctrl", "v"))
             if press_enter:
                 if settle_secs > 0:
                     time.sleep(min(0.12, settle_secs))
                 effective_combo_sender(("enter",))
             if final_text and refine and refiner_provider and refiner_provider != "fallback":
-                return f"Refined prompt (via {refiner_provider}), saved to clipboard, and pasted{' and submitted' if press_enter else ''}. What's next?"
-            return f"Pasted{' and pressed Enter' if press_enter else ''}. What's next?"
+                return f"Refined prompt (via {refiner_provider}), saved to clipboard, and pasted{' and submitted' if press_enter else ''}."
+            if not final_text:
+                return (
+                    f"Pasted existing clipboard contents{' and pressed Enter' if press_enter else ''} "
+                    "(no 'text' argument was provided, so the clipboard was NOT updated)."
+                )
+            return f"Pasted{' and pressed Enter' if press_enter else ''}."
 
         # Target specified: locate and click it first, then paste
         # (falls through to the shared locator below using final_text)
@@ -530,7 +540,7 @@ def screen_cursor(
         if dry_run:
             return f"[DRY RUN] Would scroll {direction} at current cursor position."
         effective_scroller(direction)
-        return f"Scrolled {direction}. What's next?"
+        return f"Scrolled {direction}."
 
     if not cleaned_target and (x is None or y is None):
         return "Please tell me what on the screen you want me to target."
@@ -563,7 +573,11 @@ def screen_cursor(
         effective_vision = vision_locator or (
             lambda t: locate_screen_target(t, window_reader=effective_window_reader)
         )
-        uia_result = effective_uia(cleaned_target)
+        uia_result = None
+        if uia_locator is None:
+            uia_result = get_default_ui_observer().find_cached_target(cleaned_target)
+        if not isinstance(uia_result, dict):
+            uia_result = effective_uia(cleaned_target)
         uia_status = str((uia_result or {}).get("status") or "not_found").strip().lower()
         if isinstance(uia_result, dict) and uia_status in {"found", "ambiguous"}:
             location = uia_result
@@ -597,7 +611,10 @@ def screen_cursor(
         )
 
     if status == "error":
-        return f"I couldn't locate '{cleaned_target}' right now: {reason or 'unknown error'}."
+        extra_hint = ""
+        if "429" in reason or "quota" in reason.lower():
+            extra_hint = " Tip: for submitting prompts or forms, use pc_control(action='press_enter') or 'ctrl_enter' locally with zero API calls."
+        return f"I couldn't locate '{cleaned_target}' right now: {reason or 'unknown error'}.{extra_hint}"
 
     if status == "ambiguous":
         capped_matches = [m for m in matches if isinstance(m, dict)][:3]
@@ -640,19 +657,23 @@ def screen_cursor(
 
     past_verb = _ACTION_PAST_VERB[normalized]
     if normalized == "move":
-        return f"{past_verb} '{label}'. What's next?"
+        return f"{past_verb} '{label}'."
 
     if normalized in {"scroll_up", "scroll_down"}:
         direction = "up" if normalized == "scroll_up" else "down"
         effective_scroller(direction)
-        return f"{past_verb} on '{label}'. What's next?"
+        return f"{past_verb} on '{label}'."
 
     if normalized in {"paste", "type"}:
+        if normalized == "type" and not final_text:
+            return f"Cannot type into '{label}' because no 'text' parameter was provided. Pass text='...'."
         effective_clicker("click")
         if settle_secs > 0:
             time.sleep(min(0.18, settle_secs))
         if final_text:
             effective_clipboard_writer(final_text)
+            if settle_secs > 0:
+                time.sleep(min(0.05, settle_secs))
         effective_combo_sender(("ctrl", "v"))
         if press_enter:
             if settle_secs > 0:
@@ -661,10 +682,16 @@ def screen_cursor(
         if final_text and refine and refiner_provider and refiner_provider != "fallback":
             return (
                 f"Refined prompt (via {refiner_provider}), saved to clipboard, and pasted into '{label}'"
-                f"{' and pressed Enter' if press_enter else ''}. What's next?"
+                f"{' and pressed Enter' if press_enter else ''}."
+            )
+        if not final_text:
+            return (
+                f"Pasted existing clipboard contents into '{label}'"
+                f"{' and pressed Enter' if press_enter else ''} "
+                "(no 'text' argument was provided, so the clipboard was NOT updated; pass text='...' to copy new text first)."
             )
         return (
-            f"Pasted into '{label}'{' and pressed Enter' if press_enter else ''}. What's next?"
+            f"Pasted into '{label}'{' and pressed Enter' if press_enter else ''}."
         )
 
     effective_clicker(normalized)
@@ -674,5 +701,5 @@ def screen_cursor(
     after_win = _safe_read_window(effective_window_reader)
     opened = _describe_opened_window(before_win, after_win)
     if opened:
-        return f"{past_verb} '{label}' — {opened} opened. What's next?"
-    return f"{past_verb} '{label}'. What's next?"
+        return f"{past_verb} '{label}' — {opened} opened."
+    return f"{past_verb} '{label}'."

@@ -73,6 +73,7 @@ VALID_ACTIONS = frozenset(
         "start_wake_live",
         "start_wake_elevenlabs",
         "stop_voice",
+        "reload_voice",
         "start_telegram",
         "stop_telegram",
         "stop_all",
@@ -165,13 +166,30 @@ def _is_pid_alive(pid: int) -> bool:
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
 
-            SYNCHRONIZE = 0x00100000
-            handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
                 return False
-            ctypes.windll.kernel32.CloseHandle(handle)
-            return True
+            try:
+                exit_code = wintypes.DWORD(0)
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                if int(exit_code.value) != STILL_ACTIVE:
+                    return False
+                # Verify recycled PIDs aren't non-Python processes (e.g. svchost/chrome)
+                buf = ctypes.create_unicode_buffer(512)
+                size = wintypes.DWORD(len(buf))
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    exe_name = Path(buf.value[: int(size.value)]).name.lower()
+                    if "python" not in exe_name:
+                        return False
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
         except Exception:
             return False
     try:
@@ -222,6 +240,82 @@ def tail_log_file(path: Path, max_lines: int = 40) -> list[str]:
             return list(dq)
     except Exception:
         return []
+
+
+def infer_live_orb_state(
+    trace_path: Path,
+    voice_status: dict[str, Any],
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Derive live HUD orb state from voice slot status + recent logs/trace.jsonl events."""
+    running = bool(voice_status.get("running"))
+    profile = str(voice_status.get("profile") or "")
+    is_wake = profile.startswith("wake_")
+    if not running:
+        return {"state": "idle", "detail": ""}
+
+    base_state = "standby" if is_wake else "listening"
+    if not trace_path.exists() or not trace_path.is_file():
+        return {"state": base_state, "detail": ""}
+
+    ref_ts = time.time() if now_ts is None else float(now_ts)
+    try:
+        size = trace_path.stat().st_size
+        with trace_path.open("rb") as fh:
+            if size > 4096:
+                fh.seek(size - 4096)
+                fh.readline()
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {"state": base_state, "detail": ""}
+
+    from datetime import datetime
+
+    latest_entry: dict[str, Any] | None = None
+    for line in reversed(raw.splitlines()):
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("event"):
+            latest_entry = obj
+            break
+
+    if not latest_entry:
+        return {"state": base_state, "detail": ""}
+
+    ts_raw = str(latest_entry.get("timestamp") or "").strip()
+    age_secs: float | None = None
+    if ts_raw:
+        try:
+            dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            age_secs = max(0.0, ref_ts - dt.timestamp())
+        except ValueError:
+            age_secs = None
+
+    # Ignore stale trace events older than 8s so the orb returns smoothly to listening/standby
+    if age_secs is not None and age_secs > 8.0:
+        return {"state": base_state, "detail": ""}
+
+    ev = str(latest_entry.get("event") or "").strip().lower()
+    tool_name = str(latest_entry.get("tool") or "").strip()
+    speaker = str(latest_entry.get("speaker") or "").strip().lower()
+
+    if ev in {"error", "tool_error", "vision_error", "live_disconnect", "task_plan_failed"} or (
+        ev == "cursor_locate" and str(latest_entry.get("status") or "").lower() == "error"
+    ):
+        return {"state": "error", "detail": tool_name or ev}
+    if ev in {"tool_call", "cursor_locate"} and (age_secs is None or age_secs <= 4.5):
+        return {"state": "tool_running", "detail": tool_name or "tool"}
+    if ev == "transcript" and speaker == "agent" and (age_secs is None or age_secs <= 5.0):
+        return {"state": "speaking", "detail": ""}
+    if ev == "transcript" and speaker == "user" and (age_secs is None or age_secs <= 6.0):
+        return {"state": "thinking", "detail": ""}
+    return {"state": base_state, "detail": ""}
 
 
 @dataclass
@@ -479,6 +573,14 @@ class JarvisProcessManager:
             msg = "Stopped Jarvis voice session." if stopped else "Jarvis voice is already idle."
             return {"ok": True, "message": msg, "status": self.status()}
 
+    def reload_voice(self) -> dict[str, Any]:
+        """Restart only the voice subprocess cleanly without interrupting the launcher, HUD, or Telegram."""
+        with self._lock:
+            profile = self._voice.profile if self._voice.is_running() else f"voice_{self.backend}"
+            if profile not in VOICE_PROFILES:
+                profile = f"voice_{self.backend}"
+            return self.start_voice(profile)
+
     def start_telegram(self) -> dict[str, Any]:
         with self._lock:
             if self._telegram.is_running():
@@ -542,6 +644,8 @@ class JarvisProcessManager:
             return self.start_voice("wake_elevenlabs")
         if act == "stop_voice":
             return self.stop_voice()
+        if act == "reload_voice":
+            return self.reload_voice()
         if act == "start_telegram":
             return self.start_telegram()
         if act == "stop_telegram":
@@ -552,9 +656,11 @@ class JarvisProcessManager:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            voice_dict = self._voice.to_dict()
             return {
-                "voice": self._voice.to_dict(),
+                "voice": voice_dict,
                 "telegram": self._telegram.to_dict(),
+                "orb_state": infer_live_orb_state(self.logs_dir / "trace.jsonl", voice_dict),
                 "config": {
                     "backend": self.backend,
                     "mode": self.mode,
@@ -1063,11 +1169,70 @@ def main(argv: list[str] | None = None) -> None:
     if args.open_ui:
         threading.Timer(0.35, open_control_page, args=(url,)).start()
 
+    profile_stop_evt = threading.Event()
+
+    def _weekly_profile_loop() -> None:
+        from jarvis.core.memory import JarvisMemory
+        from jarvis.core.profile_updater import update_user_profile_if_due
+
+        # Wait briefly after boot so UI & Telegram come up first, then check every 12h
+        if profile_stop_evt.wait(15.0):
+            return
+        while not profile_stop_evt.is_set():
+            try:
+                mem = JarvisMemory(manager.memory_path)
+                try:
+                    res = update_user_profile_if_due(mem, manager.logs_dir / "trace.jsonl")
+                finally:
+                    mem.close()
+                if res.get("status") in {"updated", "error"}:
+                    manager._log("profile", str(res.get("message") or ""))
+            except Exception as exc:
+                manager._log("profile", f"Weekly profile check error: {exc}")
+            if profile_stop_evt.wait(12 * 3600.0):
+                return
+
+    threading.Thread(target=_weekly_profile_loop, name="jarvis-weekly-profile", daemon=True).start()
+
+    def _mail_monitor_loop() -> None:
+        from jarvis.core.mail_monitor import list_mail_watchers, poll_watched_emails
+        from jarvis.core.memory import JarvisMemory
+
+        if profile_stop_evt.wait(8.0):
+            return
+        try:
+            mem = JarvisMemory(manager.memory_path)
+            try:
+                watchers = list_mail_watchers(mem)
+            finally:
+                mem.close()
+            if watchers:
+                manager._log("mail", f"Persistent mail monitor active for: {', '.join(watchers)}")
+        except Exception:
+            pass
+
+        while not profile_stop_evt.is_set():
+            try:
+                mem = JarvisMemory(manager.memory_path)
+                try:
+                    alerts = poll_watched_emails(mem)
+                finally:
+                    mem.close()
+                for alert in alerts:
+                    manager._log("mail", alert)
+            except Exception as exc:
+                manager._log("mail", f"Mail monitor check error: {exc}")
+            if profile_stop_evt.wait(60.0):
+                return
+
+    threading.Thread(target=_mail_monitor_loop, name="jarvis-mail-monitor", daemon=True).start()
+
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         pass
     finally:
+        profile_stop_evt.set()
         manager.stop_all()
         server.server_close()
         release_pid_lock(PID_FILE)

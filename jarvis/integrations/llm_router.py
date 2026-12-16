@@ -14,6 +14,7 @@ from jarvis.core.redactor import redact_secrets
 DEFAULT_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
 DEFAULT_ZAI_MODEL = "glm-5.2"
 DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
+GEMINI_ROUTER_FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.5-flash", "gemini-3.5-flash-lite")
 DEFAULT_GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
 DEFAULT_NVIDIA_NIM_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
@@ -326,6 +327,7 @@ class LLMRouter:
         max_tokens: int,
         json_mode: bool,
         timeout: float,
+        model_override: str | None = None,
     ) -> tuple[str, str]:
         gen_config: dict[str, Any] = {
             "temperature": float(temperature),
@@ -341,8 +343,13 @@ class LLMRouter:
         if system_prompt:
             payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
+        endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model_override}:generateContent"
+            if model_override
+            else spec.endpoint
+        )
         resp = self._http_post(
-            spec.endpoint,
+            endpoint,
             headers={"Content-Type": "application/json", "X-goog-api-key": api_key},
             json=payload,
             timeout=max(1.0, float(timeout)),
@@ -400,17 +407,47 @@ class LLMRouter:
                 started = self._clock()
                 attempt_labels.append(f"{provider_name}:{spec.model}")
                 try:
+                    used_model = spec.model
                     if spec.kind == "gemini":
-                        text, reasoning = self._call_gemini(
-                            spec,
-                            api_key,
-                            system_prompt=clean_system,
-                            user_prompt=clean_user,
-                            temperature=temperature,
-                            max_tokens=max_tokens,
-                            json_mode=json_mode,
-                            timeout=req_timeout,
-                        )
+                        gem_models = tuple(dict.fromkeys((spec.model, *GEMINI_ROUTER_FALLBACK_MODELS)))
+                        last_gem_exc: Exception | None = None
+                        text = ""
+                        reasoning = ""
+                        for g_idx, g_model in enumerate(gem_models):
+                            rem_g = deadline - self._clock()
+                            if g_idx > 0 and rem_g <= 2.0:
+                                break
+                            g_timeout = min(spec.default_timeout, max(2.0, rem_g))
+                            try:
+                                text, reasoning = self._call_gemini(
+                                    spec,
+                                    api_key,
+                                    system_prompt=clean_system,
+                                    user_prompt=clean_user,
+                                    temperature=temperature,
+                                    max_tokens=max_tokens,
+                                    json_mode=json_mode,
+                                    timeout=g_timeout,
+                                    model_override=None if g_idx == 0 else g_model,
+                                )
+                                used_model = g_model
+                                last_gem_exc = None
+                                break
+                            except requests.HTTPError as g_exc:
+                                g_status = getattr(getattr(g_exc, "response", None), "status_code", None)
+                                last_gem_exc = g_exc
+                                if g_status in {500, 502, 503, 504} and g_idx < len(gem_models) - 1:
+                                    attempt_labels.append(f"{provider_name}:{g_model}")
+                                    continue
+                                raise
+                            except requests.Timeout as g_exc:
+                                last_gem_exc = g_exc
+                                if g_idx < len(gem_models) - 1:
+                                    attempt_labels.append(f"{provider_name}:{g_model}")
+                                    continue
+                                raise
+                        if last_gem_exc is not None:
+                            raise last_gem_exc
                     else:
                         text, reasoning = self._call_openai_compatible(
                             spec,
@@ -427,15 +464,17 @@ class LLMRouter:
                     return LLMResponse(
                         text=text,
                         provider=provider_name,
-                        model=spec.model,
+                        model=used_model,
                         reasoning=reasoning,
                         latency_ms=elapsed_ms,
                         attempts=tuple(attempt_labels),
                     )
                 except requests.HTTPError as exc:
                     status = getattr(getattr(exc, "response", None), "status_code", None)
-                    if status in _COOLDOWN_STATUS_CODES or status in {401, 403}:
+                    if status in {429, 401, 403}:
                         self._mark_cooldown(provider_name, key_idx)
+                    elif status in _COOLDOWN_STATUS_CODES:
+                        self._mark_cooldown(provider_name, key_idx, seconds=min(self.cooldown_secs, 15.0))
                     attempts.append(
                         ProviderAttemptError(
                             provider_name,
@@ -452,7 +491,7 @@ class LLMRouter:
                     json.JSONDecodeError,
                 ) as exc:
                     if isinstance(exc, (requests.Timeout, requests.ConnectionError)) or provider_name == "ollama":
-                        self._mark_cooldown(provider_name, key_idx, seconds=min(self.cooldown_secs, 30.0))
+                        self._mark_cooldown(provider_name, key_idx, seconds=min(self.cooldown_secs, 15.0))
                     attempts.append(ProviderAttemptError(provider_name, type(exc).__name__))
 
         if not attempts:

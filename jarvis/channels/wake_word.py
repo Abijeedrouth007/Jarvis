@@ -59,12 +59,19 @@ DEFAULT_SLEEP_PHRASES: tuple[str, ...] = (
     "jarvis sleep",
     "standby",
     "standby mode",
+    "jarvis standby",
     "that's all jarvis",
     "sleep mode",
+)
+
+DEFAULT_STOP_PHRASES: tuple[str, ...] = (
     "stop jarvis",
     "stop the jarvis",
     "jarvis stop",
+    "end jarvis",
+    "jarvis end",
     "shut down jarvis",
+    "shutdown jarvis",
     "turn off jarvis",
     "jarvis offline",
     "go offline",
@@ -108,7 +115,15 @@ def matches_sleep_phrase(
     text: str,
     phrases: Sequence[str] = DEFAULT_SLEEP_PHRASES,
 ) -> bool:
-    """Return True if *text* contains any configured sleep/standby phrase."""
+    """Return True if *text* contains any configured standby/sleep phrase."""
+    return _matches_any_phrase(text, phrases)
+
+
+def matches_stop_phrase(
+    text: str,
+    phrases: Sequence[str] = DEFAULT_STOP_PHRASES,
+) -> bool:
+    """Return True if *text* contains any configured full shutdown/stop phrase."""
     return _matches_any_phrase(text, phrases)
 
 
@@ -1108,6 +1123,7 @@ __all__ = [
     "DEFAULT_HOTKEY_VK",
     "DEFAULT_SAMPLE_RATE",
     "DEFAULT_SLEEP_PHRASES",
+    "DEFAULT_STOP_PHRASES",
     "DEFAULT_WAKE_PHRASES",
     "GEMINI_WAKE_MODEL",
     "GeminiRateLimitError",
@@ -1128,6 +1144,7 @@ __all__ = [
     "compute_pcm16_rms",
     "encode_pcm16_wav",
     "matches_sleep_phrase",
+    "matches_stop_phrase",
     "matches_wake_phrase",
     "wait_for_wake",
 ]

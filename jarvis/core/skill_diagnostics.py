@@ -100,8 +100,9 @@ def inspect_recent_trace_errors(
         )
         if not is_error and event == "tool_call":
             if any(ind in combined for ind in _ERROR_INDICATORS):
-                # Ignore benign confirmation prompts or dry-run notices
-                if not output.lower().startswith(("[dry run]", "confirmation required")):
+                # Ignore benign confirmation prompts, dry-run notices, or prior diagnostic summaries
+                out_low = output.lower()
+                if not out_low.startswith(("[dry run]", "confirmation required", "diagnostics:")):
                     is_error = True
         if not is_error:
             continue
@@ -304,12 +305,17 @@ def diagnose_skills(
         manifest = None
 
     if manifest is None:
-        # Fallback: treat as a read-only file path diagnostic if it looks like a path
+        # Fallback: treat as a read-only file path diagnostic only if it actually looks like a path
+        looks_like_path = (
+            "/" in cleaned_target
+            or "\\" in cleaned_target
+            or cleaned_target.lower().endswith(".py")
+        )
         report = build_diagnostics_report(
             trace_path=trace_path,
             skills_dir=registry.base_dir,
             project_root=project_root,
-            target_path=cleaned_target,
+            target_path=cleaned_target if looks_like_path else "",
         )
         report["mode"] = "general"
         return report

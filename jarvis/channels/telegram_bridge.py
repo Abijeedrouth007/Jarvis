@@ -138,7 +138,7 @@ _SCREENSHOT_REQ_RE = re.compile(
     r"(?:send|show|give|take|capture|grab)(?:\s+me)?\s+(?:a\s+|the\s+)?screenshot(?:\s+of\s+(?:my\s+screen|what(?:'s|\s+is)\s+on\s+my\s+screen|the\s+screen))?"
     r"|screenshot(?:\s+of\s+(?:my\s+screen|what(?:'s|\s+is)\s+on\s+my\s+screen|the\s+screen))?"
     r"|(?:send|show)\s+me\s+(?:a\s+pic(?:ture)?|an?\s+image|a\s+photo)\s+of\s+(?:my\s+screen|what(?:'s|\s+is)\s+on\s+my\s+screen)"
-    r"|show\s+me\s+my\s+screen"
+    r"|show(?:\s+me)?\s+(?:my\s+screen|what(?:'s|\s+is)\s+on\s+my\s+screen)"
     r")"
     r"(?:\s+please)?[?.!]*$",
     re.IGNORECASE,

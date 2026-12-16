@@ -320,6 +320,18 @@
       "aliases": ["take a screenshot", "snip screen", "screenshot snip"],
       "risk": "safe"
     },
+    "press_enter": {
+      "keys": ["enter"],
+      "description": "press Enter",
+      "aliases": ["press enter", "hit enter", "enter", "submit", "press return"],
+      "risk": "safe"
+    },
+    "ctrl_enter": {
+      "keys": ["ctrl", "enter"],
+      "description": "press Ctrl+Enter to submit",
+      "aliases": ["ctrl enter", "control enter", "press control enter", "submit prompt"],
+      "risk": "safe"
+    },
     "close_window": {
       "keys": ["alt", "f4"],
       "description": "close the active window",

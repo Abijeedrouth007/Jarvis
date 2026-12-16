@@ -149,7 +149,7 @@ class TestDualJarvisModes(unittest.TestCase):
         self.assertIn("ask_screen", pc_prompt)
         self.assertIn("screen_cursor", pc_prompt)
         self.assertIn("handoff_gemini_task", pc_prompt)
-        self.assertIn("What's next?", pc_prompt)
+        self.assertIn("never ask 'What's next?'", pc_prompt)
         self.assertIn("site.docs", pc_prompt)
         self.assertNotIn("Secret personal note", pc_prompt)
 
