@@ -8,6 +8,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/calendar.events",
     "https://www.googleapis.com/auth/tasks",
     "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/gmail.modify",
 ]
 
 DEFAULT_CREDENTIALS_PATH = Path(__file__).resolve().parents[2] / "credentials.json"

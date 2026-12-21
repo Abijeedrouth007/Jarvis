@@ -101,6 +101,73 @@ CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE ON notes BEGIN
     VALUES ('delete', old.id, old.content);
     INSERT INTO notes_fts(rowid, content) VALUES (new.id, new.content);
 END;
+
+CREATE TABLE IF NOT EXISTS memory_blocks (
+    name TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    max_chars INTEGER NOT NULL DEFAULT 600,
+    source TEXT NOT NULL DEFAULT 'reflection',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS episodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal TEXT NOT NULL,
+    app_context TEXT NOT NULL DEFAULT '',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    outcome TEXT NOT NULL DEFAULT 'success',
+    lesson TEXT NOT NULL DEFAULT '',
+    use_count INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_episodes_outcome ON episodes(outcome, id DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+    goal,
+    app_context,
+    lesson,
+    content='episodes',
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS episodes_ai AFTER INSERT ON episodes BEGIN
+    INSERT INTO episodes_fts(rowid, goal, app_context, lesson)
+    VALUES (new.id, new.goal, new.app_context, new.lesson);
+END;
+
+CREATE TRIGGER IF NOT EXISTS episodes_ad AFTER DELETE ON episodes BEGIN
+    INSERT INTO episodes_fts(episodes_fts, rowid, goal, app_context, lesson)
+    VALUES ('delete', old.id, old.goal, old.app_context, old.lesson);
+END;
+
+CREATE TRIGGER IF NOT EXISTS episodes_au AFTER UPDATE ON episodes BEGIN
+    INSERT INTO episodes_fts(episodes_fts, rowid, goal, app_context, lesson)
+    VALUES ('delete', old.id, old.goal, old.app_context, old.lesson);
+    INSERT INTO episodes_fts(rowid, goal, app_context, lesson)
+    VALUES (new.id, new.goal, new.app_context, new.lesson);
+END;
+
+CREATE TABLE IF NOT EXISTS code_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'drafting',
+    approval_token TEXT NOT NULL UNIQUE,
+    diff_summary TEXT NOT NULL DEFAULT '',
+    files_json TEXT NOT NULL DEFAULT '[]',
+    test_output TEXT NOT NULL DEFAULT '',
+    evals_passed INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_code_proposals_status ON code_proposals(status, id DESC);
 """
 
 _TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
@@ -1087,6 +1154,391 @@ class JarvisMemory:
                 (safe_limit,),
             ).fetchall()
             return [self._row_to_gemini_handoff(r) for r in rows]
+
+    # --- Letta-style Core Memory Blocks & Agent-S Episodic Memory ---
+
+    def upsert_memory_block(
+        self,
+        name: str,
+        content: str,
+        *,
+        max_chars: int = 600,
+        source: str = "reflection",
+    ) -> dict[str, Any]:
+        """Create or update a named, bounded, secret-scrubbed core memory block."""
+        from jarvis.core.redactor import redact_secrets
+
+        norm_name = re.sub(r"[^a-z0-9_]+", "_", str(name or "").strip().lower()).strip("_")[:48]
+        if not norm_name:
+            raise ValueError("Memory block name cannot be empty.")
+        cap = max(80, min(2000, int(max_chars)))
+        scrubbed = redact_secrets(str(content or "").strip())[:cap]
+        ts = self._now_tz_iso()
+        src = str(source or "reflection").strip().lower()[:32] or "reflection"
+        with self._write_tx() as conn:
+            conn.execute(
+                "INSERT INTO memory_blocks(name, content, max_chars, source, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET "
+                "content = excluded.content, max_chars = excluded.max_chars, "
+                "source = excluded.source, updated_at = excluded.updated_at;",
+                (norm_name, scrubbed, cap, src, ts),
+            )
+            row = conn.execute("SELECT * FROM memory_blocks WHERE name = ?;", (norm_name,)).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def get_memory_block(self, name: str) -> dict[str, Any] | None:
+        norm_name = re.sub(r"[^a-z0-9_]+", "_", str(name or "").strip().lower()).strip("_")[:48]
+        if not norm_name:
+            return None
+        with self._lock:
+            conn = self._connect_unlocked()
+            row = conn.execute("SELECT * FROM memory_blocks WHERE name = ?;", (norm_name,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_memory_blocks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect_unlocked()
+            rows = conn.execute("SELECT * FROM memory_blocks ORDER BY name ASC;").fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_episode(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            steps = json.loads(row["steps_json"] or "[]")
+            if not isinstance(steps, list):
+                steps = []
+        except json.JSONDecodeError:
+            steps = []
+        return {
+            "id": int(row["id"]),
+            "goal": str(row["goal"]),
+            "app_context": str(row["app_context"]),
+            "steps": steps,
+            "outcome": str(row["outcome"]),
+            "lesson": str(row["lesson"]),
+            "use_count": int(row["use_count"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def record_episode(
+        self,
+        goal: str,
+        steps: list[Any],
+        *,
+        outcome: str = "success",
+        lesson: str = "",
+        app_context: str = "",
+    ) -> dict[str, Any]:
+        """Record (or increment use_count on duplicate) an Agent-S episodic workflow memory."""
+        from jarvis.core.redactor import redact_secrets
+
+        cleaned_goal = redact_secrets(" ".join(str(goal or "").split()))[:240]
+        if not cleaned_goal:
+            raise ValueError("Episode goal cannot be empty.")
+        cleaned_ctx = redact_secrets(str(app_context or "").strip())[:120]
+        cleaned_lesson = redact_secrets(" ".join(str(lesson or "").split()))[:400]
+        norm_outcome = str(outcome or "success").strip().lower()
+        if norm_outcome not in {"success", "failure", "partial"}:
+            norm_outcome = "partial"
+
+        safe_steps: list[str] = []
+        for s in list(steps or [])[:12]:
+            if isinstance(s, dict):
+                safe_steps.append(redact_secrets(json.dumps(s, ensure_ascii=True))[:200])
+            else:
+                txt = redact_secrets(" ".join(str(s).split()))[:200]
+                if txt:
+                    safe_steps.append(txt)
+        steps_json = json.dumps(safe_steps, ensure_ascii=True)
+        ts = self._now_tz_iso()
+
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT id, use_count FROM episodes WHERE LOWER(goal) = LOWER(?) AND steps_json = ? LIMIT 1;",
+                (cleaned_goal, steps_json),
+            ).fetchone()
+            if existing is not None:
+                eid = int(existing["id"])
+                conn.execute(
+                    "UPDATE episodes SET use_count = use_count + 1, outcome = ?, lesson = ?, updated_at = ? "
+                    "WHERE id = ?;",
+                    (norm_outcome, cleaned_lesson or "", ts, eid),
+                )
+            else:
+                cur = conn.execute(
+                    "INSERT INTO episodes(goal, app_context, steps_json, outcome, lesson, use_count, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 1, ?, ?);",
+                    (cleaned_goal, cleaned_ctx, steps_json, norm_outcome, cleaned_lesson, ts, ts),
+                )
+                eid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM episodes WHERE id = ?;", (eid,)).fetchone()
+            assert row is not None
+            return self._row_to_episode(row)
+
+    def search_episodes(
+        self,
+        query: str = "",
+        *,
+        limit: int = 5,
+        outcome: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Retrieve relevant episodic workflows via FTS5 (or newest first when query is empty)."""
+        safe_limit = max(1, min(50, int(limit)))
+        cleaned = str(query or "").strip()
+        norm_outcome = str(outcome).strip().lower() if outcome else None
+
+        with self._lock:
+            conn = self._connect_unlocked()
+            if not cleaned:
+                if norm_outcome:
+                    rows = conn.execute(
+                        "SELECT * FROM episodes WHERE outcome = ? ORDER BY use_count DESC, id DESC LIMIT ?;",
+                        (norm_outcome, safe_limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM episodes ORDER BY use_count DESC, id DESC LIMIT ?;",
+                        (safe_limit,),
+                    ).fetchall()
+                return [self._row_to_episode(r) for r in rows]
+
+            tokens = _TOKEN_RE.findall(cleaned.lower())[:8]
+            if tokens:
+                fts_q = " OR ".join(f'"{t}"' for t in tokens)
+                try:
+                    if norm_outcome:
+                        rows = conn.execute(
+                            "SELECT e.* FROM episodes e "
+                            "JOIN episodes_fts f ON f.rowid = e.id "
+                            "WHERE episodes_fts MATCH ? AND e.outcome = ? "
+                            "ORDER BY bm25(episodes_fts), e.use_count DESC LIMIT ?;",
+                            (fts_q, norm_outcome, safe_limit),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT e.* FROM episodes e "
+                            "JOIN episodes_fts f ON f.rowid = e.id "
+                            "WHERE episodes_fts MATCH ? "
+                            "ORDER BY bm25(episodes_fts), e.use_count DESC LIMIT ?;",
+                            (fts_q, safe_limit),
+                        ).fetchall()
+                    if rows:
+                        return [self._row_to_episode(r) for r in rows]
+                except sqlite3.OperationalError:
+                    pass
+
+            escaped = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like_pat = f"%{escaped}%"
+            if norm_outcome:
+                rows = conn.execute(
+                    "SELECT * FROM episodes WHERE outcome = ? AND "
+                    "(goal LIKE ? ESCAPE '\\' OR lesson LIKE ? ESCAPE '\\' OR app_context LIKE ? ESCAPE '\\') "
+                    "ORDER BY use_count DESC, id DESC LIMIT ?;",
+                    (norm_outcome, like_pat, like_pat, like_pat, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM episodes WHERE "
+                    "(goal LIKE ? ESCAPE '\\' OR lesson LIKE ? ESCAPE '\\' OR app_context LIKE ? ESCAPE '\\') "
+                    "ORDER BY use_count DESC, id DESC LIMIT ?;",
+                    (like_pat, like_pat, like_pat, safe_limit),
+                ).fetchall()
+            return [self._row_to_episode(r) for r in rows]
+
+    def build_brain_prompt_context(self, *, max_chars: int = 900) -> str:
+        """Render a compact, bounded prompt block of Letta memory blocks + top learned episodes."""
+        blocks = self.list_memory_blocks()
+        episodes = self.search_episodes("", limit=3)
+        parts: list[str] = []
+        for blk in blocks:
+            content = str(blk.get("content") or "").strip()
+            if content:
+                parts.append(f"[{blk['name']}] {content}")
+        if episodes:
+            ep_lines = []
+            for ep in episodes:
+                lesson = f" — {ep['lesson']}" if ep.get("lesson") else ""
+                ep_lines.append(f"{ep['goal']} ({ep['outcome']}, x{ep['use_count']}){lesson}")
+            parts.append("[learned_episodes] " + "; ".join(ep_lines))
+        if not parts:
+            return ""
+        combined = " | ".join(parts)
+        return combined[: max(120, int(max_chars))]
+
+    # --- Approval-Gated Code Evolution Proposals (Phase 3) ---
+
+    @staticmethod
+    def _row_to_code_proposal(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            files = json.loads(row["files_json"] or "[]")
+            if not isinstance(files, list):
+                files = []
+        except json.JSONDecodeError:
+            files = []
+        return {
+            "id": int(row["id"]),
+            "slug": str(row["slug"]),
+            "branch_name": str(row["branch_name"]),
+            "worktree_path": str(row["worktree_path"]),
+            "goal": str(row["goal"]),
+            "status": str(row["status"]),
+            "approval_token": str(row["approval_token"]),
+            "diff_summary": str(row["diff_summary"]),
+            "files": files,
+            "test_output": str(row["test_output"]),
+            "evals_passed": bool(row["evals_passed"]),
+            "error": str(row["error"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def create_code_proposal(
+        self,
+        *,
+        slug: str,
+        branch_name: str,
+        worktree_path: str,
+        goal: str,
+        status: str = "drafting",
+        diff_summary: str = "",
+        files: list[str] | None = None,
+        test_output: str = "",
+        evals_passed: bool = False,
+        error: str = "",
+    ) -> dict[str, Any]:
+        from jarvis.core.redactor import redact_secrets
+
+        ts = self._now_tz_iso()
+        token = secrets.token_urlsafe(18)
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO code_proposals("
+                "slug, branch_name, worktree_path, goal, status, approval_token, "
+                "diff_summary, files_json, test_output, evals_passed, error, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                (
+                    str(slug).strip()[:64],
+                    str(branch_name).strip()[:120],
+                    str(worktree_path).strip(),
+                    redact_secrets(str(goal).strip())[:400],
+                    str(status).strip().lower()[:32],
+                    token,
+                    redact_secrets(str(diff_summary).strip())[:4000],
+                    json.dumps(list(files or []), ensure_ascii=True),
+                    redact_secrets(str(test_output).strip())[:4000],
+                    1 if evals_passed else 0,
+                    redact_secrets(str(error).strip())[:1000],
+                    ts,
+                    ts,
+                ),
+            )
+            pid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM code_proposals WHERE id = ?;", (pid,)).fetchone()
+            assert row is not None
+            return self._row_to_code_proposal(row)
+
+    def get_code_proposal(self, proposal_id: int | str) -> dict[str, Any] | None:
+        raw = str(proposal_id or "").strip()
+        if not raw.isdigit():
+            return None
+        with self._lock:
+            conn = self._connect_unlocked()
+            row = conn.execute("SELECT * FROM code_proposals WHERE id = ?;", (int(raw),)).fetchone()
+            return self._row_to_code_proposal(row) if row is not None else None
+
+    def list_code_proposals(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(50, int(limit)))
+        with self._lock:
+            conn = self._connect_unlocked()
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM code_proposals WHERE status = ? ORDER BY id DESC LIMIT ?;",
+                    (str(status).strip().lower(), safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM code_proposals ORDER BY id DESC LIMIT ?;",
+                    (safe_limit,),
+                ).fetchall()
+            return [self._row_to_code_proposal(r) for r in rows]
+
+    def update_code_proposal(
+        self,
+        proposal_id: int,
+        *,
+        status: str | None = None,
+        diff_summary: str | None = None,
+        files: list[str] | None = None,
+        test_output: str | None = None,
+        evals_passed: bool | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any] | None:
+        from jarvis.core.redactor import redact_secrets
+
+        updates: list[str] = ["updated_at = ?"]
+        params: list[Any] = [self._now_tz_iso()]
+        if status is not None:
+            updates.append("status = ?")
+            params.append(str(status).strip().lower()[:32])
+        if diff_summary is not None:
+            updates.append("diff_summary = ?")
+            params.append(redact_secrets(str(diff_summary).strip())[:4000])
+        if files is not None:
+            updates.append("files_json = ?")
+            params.append(json.dumps(list(files), ensure_ascii=True))
+        if test_output is not None:
+            updates.append("test_output = ?")
+            params.append(redact_secrets(str(test_output).strip())[:4000])
+        if evals_passed is not None:
+            updates.append("evals_passed = ?")
+            params.append(1 if evals_passed else 0)
+        if error is not None:
+            updates.append("error = ?")
+            params.append(redact_secrets(str(error).strip())[:1000])
+
+        params.append(int(proposal_id))
+        with self._write_tx() as conn:
+            conn.execute(f"UPDATE code_proposals SET {', '.join(updates)} WHERE id = ?;", params)
+            row = conn.execute("SELECT * FROM code_proposals WHERE id = ?;", (int(proposal_id),)).fetchone()
+            return self._row_to_code_proposal(row) if row is not None else None
+
+    def claim_code_proposal_approval(
+        self,
+        proposal_id: int | str,
+        *,
+        approval_token: str | None = None,
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Atomically transition a verified pending_approval proposal to merging (single-use claim)."""
+        raw = str(proposal_id or "").strip()
+        if not raw.isdigit():
+            return False, "Proposal ID must be a positive integer.", None
+        pid = int(raw)
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM code_proposals WHERE id = ?;", (pid,)).fetchone()
+            if row is None:
+                return False, f"Code proposal #{pid} was not found.", None
+            prop = self._row_to_code_proposal(row)
+            if prop["status"] != "pending_approval":
+                return False, f"Code proposal #{pid} cannot be approved (status={prop['status']}).", prop
+            if not prop["evals_passed"]:
+                return False, f"Code proposal #{pid} did not pass unittest + evals.py gate; merge blocked.", prop
+            if approval_token is not None and approval_token != prop["approval_token"]:
+                return False, "Invalid approval token for code proposal.", prop
+            conn.execute(
+                "UPDATE code_proposals SET status = 'merging', updated_at = ? WHERE id = ?;",
+                (self._now_tz_iso(), pid),
+            )
+            updated = conn.execute("SELECT * FROM code_proposals WHERE id = ?;", (pid,)).fetchone()
+            assert updated is not None
+            return True, "Claimed approval.", self._row_to_code_proposal(updated)
 
 
 def _split_sql_statements(sql: str) -> list[str]:

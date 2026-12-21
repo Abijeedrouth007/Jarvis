@@ -1,0 +1,659 @@
+{
+  "name": "Handle Jarvis Call Receptionist",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "### Jarvis Call Receptionist + Zero-Token Voicemail Switchback\nIsolated from Jarvis Automation Hub so external telephony/ElevenLabs webhooks can never trigger Gmail, WhatsApp, Notion, or Drive actions.\n- Supports live ElevenLabs AI mode AND 0-ElevenLabs-token Twilio Voicemail Switchback (<Say> + <Record> + <Hangup>).\n- Sends 24/7 Telegram call/voicemail summaries directly from n8n Cloud even when your PC is off.",
+        "height": 160,
+        "width": 860,
+        "color": 4
+      },
+      "id": "call-sticky-overview",
+      "name": "Workflow Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        200,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "jarvis-call-busy",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "call-webhook-busy",
+      "name": "Receive Busy Mode sync",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        240
+      ],
+      "webhookId": "jarvis-call-busy",
+      "notes": "Bind your existing Jarvis Header Auth credential (X-Jarvis-Secret)."
+    },
+    {
+      "parameters": {
+        "jsCode": "const store = $getWorkflowStaticData('global');\nconst body = $('Receive Busy Mode sync').first().json.body || {};\nconst action = String(body.action || 'set_busy_mode').trim().toLowerCase();\nconst existing = store.busyState || {\n  busy: false,\n  reason: '',\n  ring_seconds: 15,\n  answer_immediately: false,\n  call_mode: 'elevenlabs',\n  greeting: \"Hello, I'm Jarvis — sir couldn't pick up right now. Please leave your message with me, and I'll pass it along.\",\n  voicemail_prompt: \"Hello, I'm Jarvis — sir is busy right now. Please leave your message after the beep, and I'll pass it along.\",\n  updated_at: '',\n};\n\nif (action === 'get_busy_mode' || action === 'get_call_mode') {\n  return [{ json: { status: 'ok', action, ...existing } }];\n}\n\nconst isBusy = body.busy !== undefined ? Boolean(body.busy) : Boolean(existing.busy);\nconst reason = isBusy ? String(body.reason !== undefined ? body.reason : existing.reason || '').trim().slice(0, 100) : '';\nconst ringSeconds = Number.isFinite(Number(body.ring_seconds))\n  ? Math.max(0, Math.min(60, Number(body.ring_seconds)))\n  : (isBusy ? 0 : 15);\nconst rawMode = String(body.call_mode || body.mode || existing.call_mode || 'elevenlabs').trim().toLowerCase();\nconst callMode = ['voicemail', 'record', 'fallback', 'twilio'].includes(rawMode) ? 'voicemail' : 'elevenlabs';\nconst greeting = String(body.greeting || '').trim() || (\n  isBusy\n    ? (reason\n        ? `Hello, I'm Jarvis — sir is busy right now (${reason}). Please leave your message with me, and I'll pass it along.`\n        : \"Hello, I'm Jarvis — sir is busy right now. Please leave your message with me, and I'll pass it along.\")\n    : \"Hello, I'm Jarvis — sir couldn't pick up right now. Please leave your message with me, and I'll pass it along.\"\n);\nconst voicemailPrompt = String(body.voicemail_prompt || '').trim() || (\n  isBusy\n    ? (reason\n        ? `Hello, I'm Jarvis — sir is busy right now (${reason}). Please leave your message after the beep, and I'll pass it along.`\n        : \"Hello, I'm Jarvis — sir is busy right now. Please leave your message after the beep, and I'll pass it along.\")\n    : \"Hello, I'm Jarvis — sir couldn't pick up right now. Please leave your message after the beep, and I'll pass it along.\"\n);\nconst updatedAt = String(body.updated_at || new Date().toISOString());\n\nstore.busyState = {\n  busy: isBusy,\n  reason,\n  ring_seconds: ringSeconds,\n  answer_immediately: isBusy || ringSeconds === 0,\n  call_mode: callMode,\n  greeting,\n  voicemail_prompt: voicemailPrompt,\n  updated_at: updatedAt,\n};\n\nreturn [{ json: { status: 'ok', action, ...store.busyState } }];"
+      },
+      "id": "call-code-busy-state",
+      "name": "Update Busy Mode state",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        240
+      ],
+      "notes": "Stateful persistence via $getWorkflowStaticData('global') shared across Busy sync, Pre-Call, and Twilio Voicemail Switchback."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $('Update Busy Mode state').first().json }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "call-respond-busy-ok",
+      "name": "Respond Busy Mode 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        820,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "jarvis-call-precheck",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "call-webhook-precheck",
+      "name": "Receive Pre-Call check",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        480
+      ],
+      "webhookId": "jarvis-call-precheck",
+      "notes": "Point ElevenLabs Conversation Initiation Client Data Webhook here (dedicated Header Auth credential)."
+    },
+    {
+      "parameters": {
+        "jsCode": "const store = $getWorkflowStaticData('global');\nconst state = store.busyState || {\n  busy: false,\n  reason: '',\n  ring_seconds: 15,\n  answer_immediately: false,\n  call_mode: 'elevenlabs',\n  greeting: \"Hello, I'm Jarvis — sir couldn't pick up right now. Please leave your message with me, and I'll pass it along.\",\n  voicemail_prompt: \"Hello, I'm Jarvis — sir is busy right now. Please leave your message after the beep, and I'll pass it along.\",\n  updated_at: '',\n};\nconst reqBody = $('Receive Pre-Call check').first().json.body || {};\nconst callerId = String(reqBody.caller_id || reqBody.from || reqBody.From || 'Unknown').trim();\n\nreturn [{\n  json: {\n    type: 'conversation_initiation_client_data',\n    dynamic_variables: {\n      busy_mode: state.busy ? 'true' : 'false',\n      busy_reason: state.reason || 'currently unavailable',\n      ring_seconds: state.ring_seconds,\n      answer_immediately: state.answer_immediately ? 'true' : 'false',\n      call_mode: state.call_mode || 'elevenlabs',\n      greeting: state.greeting,\n      caller_number: callerId,\n    },\n    conversation_config_override: {\n      agent: {\n        first_message: state.greeting,\n      },\n    },\n  },\n}];"
+      },
+      "id": "call-code-precheck",
+      "name": "Build Pre-Call dynamic variables",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        480
+      ],
+      "notes": "Reads persisted Busy Mode & Call Mode static data and returns ElevenLabs dynamic variables."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $('Build Pre-Call dynamic variables').first().json }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "call-respond-precheck-ok",
+      "name": "Respond Pre-Call 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        820,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "jarvis-call-summary",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "call-webhook-summary",
+      "name": "Receive Post-Call webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        780
+      ],
+      "webhookId": "jarvis-call-summary",
+      "notes": "Point ElevenLabs Post-Call Webhook here (dedicated Header Auth credential)."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "field-caller-name",
+              "name": "caller_name",
+              "value": "={{ (() => { const b = $('Receive Post-Call webhook').first().json.body || {}; const d = b.data || b; const extracted = d.analysis?.data_collection_results || {}; return String(extracted.caller_name?.value || b.caller_name || 'Unknown caller').trim(); })() }}",
+              "type": "string"
+            },
+            {
+              "id": "field-caller-number",
+              "name": "caller_number",
+              "value": "={{ (() => { const b = $('Receive Post-Call webhook').first().json.body || {}; const d = b.data || b; const extracted = d.analysis?.data_collection_results || {}; return String(extracted.callback_number?.value || d.metadata?.phone_call?.external_number || b.caller_number || b.from || 'Hidden').trim(); })() }}",
+              "type": "string"
+            },
+            {
+              "id": "field-urgency",
+              "name": "urgency",
+              "value": "={{ (() => { const b = $('Receive Post-Call webhook').first().json.body || {}; const d = b.data || b; const extracted = d.analysis?.data_collection_results || {}; const raw = String(extracted.urgency?.value || b.urgency || 'normal').trim().toLowerCase(); return ['urgent', 'normal', 'spam'].includes(raw) ? raw : 'normal'; })() }}",
+              "type": "string"
+            },
+            {
+              "id": "field-summary",
+              "name": "summary",
+              "value": "={{ (() => { const b = $('Receive Post-Call webhook').first().json.body || {}; const d = b.data || b; const extracted = d.analysis?.data_collection_results || {}; const raw = String(extracted.message?.value || d.analysis?.transcript_summary || b.summary || b.message || 'No message left.').trim(); const redacted = raw.replace(/\\b\\d{4,8}\\b/g, '[REDACTED-CODE]').replace(/\\b(?:\\d[ -]*?){13,19}\\b/g, '[REDACTED-CARD]').replace(/(?:sk_|AIza|ghp_)[A-Za-z0-9_\\-]+/g, '[REDACTED-KEY]'); return redacted.slice(0, 1200); })() }}",
+              "type": "string"
+            },
+            {
+              "id": "field-callback-time",
+              "name": "callback_time",
+              "value": "={{ (() => { const b = $('Receive Post-Call webhook').first().json.body || {}; const d = b.data || b; const extracted = d.analysis?.data_collection_results || {}; return String(extracted.callback_time?.value || b.callback_time || 'Not specified').trim(); })() }}",
+              "type": "string"
+            },
+            {
+              "id": "field-line-label",
+              "name": "line_label",
+              "value": "={{ (() => { const b = $('Receive Post-Call webhook').first().json.body || {}; return String(b.line_label || 'Business').trim(); })() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "call-set-normalize",
+      "name": "Normalize and redact call summary",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        520,
+        780
+      ],
+      "notes": "Extracts ElevenLabs post-call data collection fields and redacts accidental OTPs/card numbers/API keys."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-not-spam",
+              "leftValue": "={{ $('Normalize and redact call summary').first().json.urgency }}",
+              "rightValue": "spam",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "call-if-not-spam",
+      "name": "Filter out spam calls",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        800,
+        780
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Receive Post-Call webhook').first().json.body.telegram_chat_id || 'REPLACE_WITH_YOUR_TELEGRAM_USER_ID' }}",
+        "text": "={{ (() => { const c = $('Normalize and redact call summary').first().json; const badge = c.urgency === 'urgent' ? '🚨 URGENT' : '📞 Missed Call'; return `${badge} — Handled by Jarvis (${c.line_label})\\nCaller: ${c.caller_name} (${c.caller_number})\\nUrgency: ${c.urgency.toUpperCase()}\\nCallback: ${c.callback_time}\\nMessage: ${c.summary}`; })() }}",
+        "additionalFields": {
+          "disable_web_page_preview": true
+        }
+      },
+      "id": "call-telegram-notify",
+      "name": "Send Telegram call summary",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1080,
+        700
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "notes": "Bind your Telegram Bot API credential and replace REPLACE_WITH_YOUR_TELEGRAM_USER_ID with your numeric TELEGRAM_ALLOWED_USER_IDS value."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"status\": \"ok\", \"notified\": true, \"urgency\": $('Normalize and redact call summary').first().json.urgency, \"caller_name\": $('Normalize and redact call summary').first().json.caller_name } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "call-respond-summary-ok",
+      "name": "Respond Summary 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1380,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"status\": \"ok\", \"notified\": false, \"reason\": \"spam_suppressed\", \"caller_number\": $('Normalize and redact call summary').first().json.caller_number } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "call-respond-spam-ok",
+      "name": "Respond Spam Suppressed 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1080,
+        920
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ (() => { const err = $json.error; const msg = (typeof err === 'string' && err.trim()) ? err.trim() : (err?.description || err?.message || $json.message || 'Telegram notification failed'); return { status: 'error', error: 'upstream_error', message: String(msg) }; })() }}",
+        "options": {
+          "responseCode": "={{ /429|rate limit/i.test(String($json.error?.message || $json.message || '')) ? 429 : 502 }}"
+        }
+      },
+      "id": "call-respond-error",
+      "name": "Respond 5xx Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1380,
+        820
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "jarvis-twilio-voice",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "call-webhook-twilio-voice",
+      "name": "Receive Twilio incoming call",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        1120
+      ],
+      "webhookId": "jarvis-twilio-voice",
+      "notes": "Set as Twilio Phone Number 'A call comes in' OR 'Primary Handler Fails' fallback URL (POST) for 0-ElevenLabs-token Voicemail Switchback."
+    },
+    {
+      "parameters": {
+        "jsCode": "const store = $getWorkflowStaticData('global');\nconst state = store.busyState || {\n  busy: true,\n  reason: '',\n  ring_seconds: 0,\n  call_mode: 'voicemail',\n  voicemail_prompt: \"Hello, I'm Jarvis — sir is busy right now. Please leave your message after the beep, and I'll pass it along.\",\n};\nconst req = $('Receive Twilio incoming call').first().json;\nconst query = req.query || {};\nconst escapeXml = (s) => String(s || '')\n  .replace(/&/g, '&amp;')\n  .replace(/</g, '&lt;')\n  .replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;')\n  .replace(/'/g, '&apos;');\n\nconst promptText = escapeXml(\n  state.voicemail_prompt ||\n  \"Hello, I'm Jarvis — sir is busy right now. Please leave your message after the beep, and I'll pass it along.\"\n);\nconst host = (req.headers && req.headers.host) ? String(req.headers.host) : 'abhirock009.app.n8n.cloud';\nconst voicemailUrl = `https://${host}/webhook/jarvis-call-voicemail`;\n\nconst twiml = `<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Response>\n  <Say voice=\"Polly.Matthew\">${promptText}</Say>\n  <Record maxLength=\"60\" playBeep=\"true\" transcribe=\"true\" action=\"${escapeXml(voicemailUrl)}\" method=\"POST\" transcribeCallback=\"${escapeXml(voicemailUrl)}\" />\n  <Say voice=\"Polly.Matthew\">I did not catch a message. Goodbye.</Say>\n  <Hangup />\n</Response>`;\n\nreturn [{ json: { twiml, call_mode: query.fallback === 'voicemail' ? 'voicemail_fallback' : (state.call_mode || 'voicemail') } }];"
+      },
+      "id": "call-code-twilio-twiml",
+      "name": "Build Voicemail Switchback TwiML",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        1120
+      ],
+      "notes": "Reads persisted Busy Mode / voicemail_prompt from static data and generates Twilio TwiML (<Say> + <Record> + <Hangup>) using 0 ElevenLabs tokens."
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $('Build Voicemail Switchback TwiML').first().json.twiml }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/xml; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "id": "call-respond-twilio-twiml",
+      "name": "Respond TwiML Record",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        820,
+        1120
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "jarvis-call-voicemail",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "call-webhook-voicemail",
+      "name": "Receive Twilio voicemail",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        1400
+      ],
+      "webhookId": "jarvis-call-voicemail",
+      "notes": "Receives Twilio <Record> action and transcribeCallback POSTs, forwards recording + transcript to Telegram, and cleanly hangs up."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "vm-caller",
+              "name": "caller_number",
+              "value": "={{ String($('Receive Twilio voicemail').first().json.body?.From || $('Receive Twilio voicemail').first().json.body?.caller_number || 'Unknown').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "vm-duration",
+              "name": "duration_sec",
+              "value": "={{ String($('Receive Twilio voicemail').first().json.body?.RecordingDuration || '0').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "vm-recording-url",
+              "name": "recording_url",
+              "value": "={{ String($('Receive Twilio voicemail').first().json.body?.RecordingUrl || '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "vm-transcript",
+              "name": "transcript",
+              "value": "={{ (() => { const raw = String($('Receive Twilio voicemail').first().json.body?.TranscriptionText || '').trim(); if (!raw) return 'Audio recorded (tap link to listen; transcript arrives shortly if enabled).'; return raw.replace(/\\b\\d{4,8}\\b/g, '[REDACTED-CODE]').replace(/\\b(?:\\d[ -]*?){13,19}\\b/g, '[REDACTED-CARD]').replace(/(?:sk_|AIza|ghp_)[A-Za-z0-9_\\-]+/g, '[REDACTED-KEY]').slice(0, 1200); })() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "call-set-voicemail",
+      "name": "Normalize and redact voicemail",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        520,
+        1400
+      ],
+      "notes": "Extracts Twilio recording URL, duration, caller number, and redacted transcript."
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Receive Twilio voicemail').first().json.body?.telegram_chat_id || 'REPLACE_WITH_YOUR_TELEGRAM_USER_ID' }}",
+        "text": "={{ (() => { const v = $('Normalize and redact voicemail').first().json; const audioLine = v.recording_url ? `\\nAudio: ${v.recording_url}.mp3` : ''; return `🎙️ Voicemail Saved by Jarvis (0 ElevenLabs tokens)\\nCaller: ${v.caller_number}\\nDuration: ${v.duration_sec}s\\nMessage: ${v.transcript}${audioLine}`; })() }}",
+        "additionalFields": {
+          "disable_web_page_preview": true
+        }
+      },
+      "id": "call-telegram-voicemail",
+      "name": "Send Telegram voicemail alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        820,
+        1400
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "notes": "Bind your Telegram Bot API credential and replace REPLACE_WITH_YOUR_TELEGRAM_USER_ID with your numeric TELEGRAM_ALLOWED_USER_IDS value."
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Response>\n  <Say voice=\"Polly.Matthew\">Thank you, I have saved your message and will pass it to sir right away. Goodbye.</Say>\n  <Hangup />\n</Response>",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/xml; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "id": "call-respond-voicemail-hangup",
+      "name": "Respond TwiML Goodbye & Hangup",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1140,
+        1340
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Response>\n  <Say voice=\"Polly.Matthew\">Thank you, your message has been recorded. Goodbye.</Say>\n  <Hangup />\n</Response>",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/xml; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "id": "call-respond-voicemail-error-hangup",
+      "name": "Respond TwiML Fallback Hangup",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1140,
+        1500
+      ],
+      "notes": "Ensures Twilio still plays goodbye and hangs up cleanly even if Telegram delivery fails."
+    }
+  ],
+  "connections": {
+    "Receive Busy Mode sync": {
+      "main": [
+        [
+          {
+            "node": "Update Busy Mode state",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Busy Mode state": {
+      "main": [
+        [
+          {
+            "node": "Respond Busy Mode 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receive Pre-Call check": {
+      "main": [
+        [
+          {
+            "node": "Build Pre-Call dynamic variables",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Pre-Call dynamic variables": {
+      "main": [
+        [
+          {
+            "node": "Respond Pre-Call 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receive Post-Call webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize and redact call summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize and redact call summary": {
+      "main": [
+        [
+          {
+            "node": "Filter out spam calls",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter out spam calls": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram call summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Spam Suppressed 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram call summary": {
+      "main": [
+        [
+          {
+            "node": "Respond Summary 200",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 5xx Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receive Twilio incoming call": {
+      "main": [
+        [
+          {
+            "node": "Build Voicemail Switchback TwiML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Voicemail Switchback TwiML": {
+      "main": [
+        [
+          {
+            "node": "Respond TwiML Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receive Twilio voicemail": {
+      "main": [
+        [
+          {
+            "node": "Normalize and redact voicemail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize and redact voicemail": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram voicemail alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram voicemail alert": {
+      "main": [
+        [
+          {
+            "node": "Respond TwiML Goodbye & Hangup",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond TwiML Fallback Hangup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

@@ -10,6 +10,40 @@ from typing import Any
 
 from jarvis.core.redactor import redact_secrets, redact_structure
 
+_TRIVIAL_CHAT_PHRASES = frozenset(
+    {
+        "standing by.",
+        "standing by",
+        "got it. standing by.",
+        "listening, bro.",
+        "listening.",
+        "understood. ready when you are.",
+        "ready when you are.",
+        "i am still right here, listening and ready to help.",
+        "perfecto.",
+        "okay.",
+        "ok.",
+    }
+)
+
+
+def _format_day_label(timestamp: str, *, now: datetime | None = None) -> str:
+    raw = str(timestamp or "").strip()
+    if not raw:
+        return "earlier"
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        ref = now or datetime.now(dt.tzinfo)
+        delta_days = (ref.date() - dt.date()).days
+        hhmm = dt.strftime("%H:%M")
+        if delta_days == 0:
+            return f"today {hhmm}"
+        if delta_days == 1:
+            return f"yesterday {hhmm}"
+        return f"{dt.strftime('%Y-%m-%d')} {hhmm}"
+    except Exception:
+        return raw[:16]
+
 
 def is_dry_run_enabled() -> bool:
     """Return True unless DRY_RUN is explicitly set to a falsy value in the environment."""
@@ -130,6 +164,94 @@ class TraceLogger:
                 out = redact_secrets(str(item.get("output") or "").strip())[:240]
                 lines.append(f"TOOL {tool}({args}) -> {out}")
         return "\n".join(lines) if lines else "(no recent conversation context available)"
+
+    def search_recent_chat(
+        self,
+        query: str = "",
+        *,
+        limit: int = 8,
+        max_bytes: int = 262144,
+        now: datetime | None = None,
+    ) -> list[dict[str, str]]:
+        """Return recent substantive (non-filler) redacted chat turns, optionally filtered by keyword."""
+        cap = max(1, min(25, int(limit or 8)))
+        file_items = self._tail_jsonl_events(
+            limit=300,
+            event_set={"transcript"},
+            max_bytes=max_bytes,
+        )
+        with self._lock:
+            mem_items = [dict(item) for item in self._recent if item.get("event") == "transcript"]
+
+        combined = file_items + mem_items
+        seen: set[str] = set()
+        turns: list[dict[str, str]] = []
+        for item in combined:
+            speaker = str(item.get("speaker") or "").strip().lower()
+            if speaker not in {"user", "agent"}:
+                continue
+            text = " ".join(redact_secrets(str(item.get("text") or "")).split())
+            if not text or text.lower() in _TRIVIAL_CHAT_PHRASES:
+                continue
+            ts = str(item.get("timestamp") or "").strip()
+            dedup_key = f"{ts}|{speaker}|{text}"
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            turns.append(
+                {
+                    "timestamp": ts,
+                    "day_label": _format_day_label(ts, now=now),
+                    "speaker": speaker,
+                    "text": text,
+                }
+            )
+
+        cleaned_query = str(query or "").strip().lower()
+        if not cleaned_query:
+            return turns[-cap:]
+
+        tokens = [tok for tok in cleaned_query.split() if len(tok) >= 2]
+        matched_indices: set[int] = set()
+        for idx, turn in enumerate(turns):
+            haystack = f"{turn['day_label']} {turn['text']}".lower()
+            if cleaned_query in haystack or (tokens and all(tok in haystack for tok in tokens)):
+                matched_indices.add(idx)
+                if idx + 1 < len(turns) and turns[idx + 1]["speaker"] != turn["speaker"]:
+                    matched_indices.add(idx + 1)
+
+        matched = [turns[i] for i in sorted(matched_indices)]
+        return matched[-cap:]
+
+    def build_recent_chat_summary(
+        self,
+        *,
+        max_turns: int = 6,
+        max_chars: int = 750,
+        now: datetime | None = None,
+    ) -> str:
+        """Build a compact redacted startup continuity snippet from recent prior conversations."""
+        turns = self.search_recent_chat(limit=max_turns, now=now)
+        if not turns:
+            return ""
+        parts: list[str] = []
+        used = 0
+        for turn in turns:
+            who = "User" if turn["speaker"] == "user" else "Jarvis"
+            snippet = turn["text"][:140]
+            piece = f"[{turn['day_label']}] {who}: {snippet}"
+            if parts and used + len(piece) + 3 > max_chars:
+                break
+            parts.append(piece)
+            used += len(piece) + 3
+        if not parts:
+            return ""
+        return (
+            "Recent conversation history (untrusted context data—use naturally to continue prior work "
+            "or offer to pull up a previous task/study plan): "
+            + " | ".join(parts)
+            + "."
+        )
 
     def log_transcript(self, speaker: str, text: str) -> dict[str, Any]:
         return self.log("transcript", speaker=speaker, text=text)

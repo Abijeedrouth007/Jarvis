@@ -160,6 +160,46 @@ class TestJarvisLauncherManagerAndHttp(unittest.TestCase):
         self.assertIn("--live", cmd)
         self.assertIn("elevenlabs", cmd)
 
+    def test_set_config_auto_reloads_running_voice_on_mode_switch(self) -> None:
+        # Start voice in daily mode
+        self.manager.handle_action("set_config", mode="daily")
+        started = self.manager.handle_action("start_voice_live")
+        self.assertTrue(started["ok"])
+        self.assertIn("--mode", self.spawned[-1].cmd)
+        self.assertEqual(self.spawned[-1].cmd[self.spawned[-1].cmd.index("--mode") + 1], "daily")
+        first_proc = self.spawned[-1]
+
+        # Switching to all-tools mode while voice is running must auto-reload voice with --mode all
+        switched = self.manager.handle_action("set_config", mode="all")
+        self.assertTrue(switched["ok"])
+        self.assertIn("voice", switched.get("reloaded", []))
+        self.assertIsNotNone(first_proc.poll())
+        self.assertEqual(self.spawned[-1].cmd[self.spawned[-1].cmd.index("--mode") + 1], "all")
+
+    def test_sync_mobile_bridge_drains_and_executes_queued_pc_commands(self) -> None:
+        from unittest.mock import patch
+
+        queued = [
+            {"id": "pc_2", "command": "mute on my pc", "status": "queued_online"},
+            {"id": "pc_1", "command": "set volume to 40 on my laptop", "status": "queued_online"},
+        ]
+        with (
+            patch("jarvis.core.busy_mode.send_pc_heartbeat", return_value=(True, queued)) as mock_hb,
+            patch("jarvis.core.busy_mode.pull_remote_call_state", return_value=(True, {"call_control_mode": "off"})),
+        ):
+            res = self.manager.sync_mobile_bridge()
+        self.assertTrue(res["ok"])
+        mock_hb.assert_called_once_with(drain_queue=True)
+        executed = res["executed"]
+        self.assertEqual(len(executed), 2)
+        # FIFO order: pc_1 executed before pc_2
+        self.assertEqual(executed[0]["id"], "pc_1")
+        self.assertEqual(executed[0]["tool"], "pc_control")
+        self.assertIn("40%", executed[0]["output"])
+        self.assertEqual(executed[1]["id"], "pc_2")
+        self.assertEqual(executed[1]["tool"], "pc_control")
+        self.assertIn("mute", executed[1]["output"].lower())
+
     def test_host_origin_and_strict_localhost_guardrails(self) -> None:
         with self.assertRaises(ValueError):
             create_launcher_server(self.manager, host="0.0.0.0", port=0)

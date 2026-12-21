@@ -17,7 +17,7 @@ from jarvis.core.memory import JarvisMemory  # noqa: E402
 PROFILE: dict[str, str] = {
     "profile.identity": (
         "Abhijith Rauth (spelled A-B-H-I-J-I-T-H R-A-U-T-H), student and hands-on AI builder based in Hyderabad. "
-        "Personal email: abhijithrauth5@gmail.com (always double-check this spelling; past drafts went to misspelled addresses). "
+        "Primary email: rauthabhijith@gmail.com (use this email address every time; secondary/older email: abhijithrauth5@gmail.com). "
         "He built and keeps upgrading Jarvis himself, so he tests features deliberately and reports bugs precisely."
     ),
     "profile.languages": (
@@ -52,7 +52,7 @@ PROFILE: dict[str, str] = {
     ),
     "profile.communication_tasks": (
         "Sends WhatsApp and drafts/sends Gmail via n8n (always preview, then confirm). "
-        "Known contacts: Abhijith (abhijithrauth5@gmail.com), Tejas (tejas.rauth29@gmail.com - exact spelling with 'h'). "
+        "Known contacts: Abhijith (rauthabhijith@gmail.com), Tejas (tejas.rauth29@gmail.com - exact spelling with 'h'). "
         "Persistently monitors emails from tejas.rauth29@gmail.com. Wants a 5 PM bullet email summary and weekend wrap-up."
     ),
     "profile.music_and_media": (
@@ -78,6 +78,7 @@ def main() -> None:
     mem = JarvisMemory(ROOT / "data" / "memory.db", default_user_name="Abhijith")
     try:
         mem.set_preference("user_name", "Abhijith")
+        mem.set_preference("user_email", "rauthabhijith@gmail.com")
         mem.set_preference("skip_intro_greeting", "true")
         cleaned = sanitize_profile_dict(PROFILE)
         for key, value in cleaned.items():

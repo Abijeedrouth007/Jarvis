@@ -20,6 +20,11 @@ from jarvis.integrations.web_lookup import (
     find_official_homepage,
     find_youtube_music_watch_url,
 )
+from jarvis.pc.audio_routing import (
+    list_audio_output_devices as _default_list_audio_devices,
+    select_audio_device,
+    set_default_audio_output_device as _default_set_audio_device,
+)
 from jarvis.pc.shortcut_registry import (
     list_shortcuts as format_shortcuts_list,
     resolve_shortcut,
@@ -104,6 +109,8 @@ def _builtin_folders() -> dict[str, Path]:
         "documents": _pick_known_folder("Documents"),
         "downloads": _pick_known_folder("Downloads"),
         "pictures": _pick_known_folder("Pictures"),
+        "videos": _pick_known_folder("Videos"),
+        "music": _pick_known_folder("Music"),
         "jarvis": Path(__file__).resolve().parents[2],
     }
 
@@ -111,6 +118,7 @@ def _builtin_folders() -> dict[str, Path]:
 # Built-in allowlisted HTTPS websites
 BUILTIN_WEBSITES: dict[str, str] = {
     "google": "https://www.google.com",
+    "google_flow": "https://labs.google/fx/tools/flow",
     "github": "https://github.com",
     "youtube": "https://www.youtube.com",
     "youtube_music": "https://music.youtube.com",
@@ -178,6 +186,124 @@ _BLOCKED_EXECUTABLES: frozenset[str] = frozenset(
 )
 
 
+_BLOCKED_LNK_TOKENS: frozenset[str] = frozenset(
+    {
+        "powershell",
+        "pwsh",
+        "cmd",
+        "command_prompt",
+        "terminal",
+        "windows_terminal",
+        "bash",
+        "wsl",
+        "regedit",
+        "mshta",
+        "wscript",
+        "cscript",
+        "rundll32",
+        "uninstall",
+        "unins",
+        "diskpart",
+        "format",
+    }
+)
+
+
+def _is_blocked_app_alias(normalized_name: str) -> bool:
+    if not normalized_name:
+        return True
+    if normalized_name in _BLOCKED_LNK_TOKENS or f"{normalized_name}.exe" in _BLOCKED_EXECUTABLES:
+        return True
+    parts = set(normalized_name.split("_"))
+    return bool(parts & _BLOCKED_LNK_TOKENS)
+
+
+def _safe_shortcut_dirs() -> list[tuple[Path, int]]:
+    """Return existing Windows Desktop and Start Menu shortcut directories with max scan depth."""
+    home = Path.home()
+    candidates: list[tuple[Path, int]] = [
+        (home / "Desktop", 1),
+        (home / "OneDrive" / "Desktop", 1),
+        (Path(r"C:\Users\Public\Desktop"), 1),
+    ]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append((Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs", 2))
+    programdata = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    candidates.append((Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs", 2))
+
+    seen: set[Path] = set()
+    existing: list[tuple[Path, int]] = []
+    for path, depth in candidates:
+        try:
+            if path.is_dir():
+                resolved = path.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    existing.append((resolved, depth))
+        except OSError:
+            continue
+    return existing
+
+
+def _discover_desktop_app_shortcut(
+    key: str,
+    *,
+    shortcut_dirs: list[Path] | None = None,
+) -> Path | None:
+    """Safely locate an installed Desktop or Start Menu .lnk app shortcut matching `key`."""
+    if not key or _is_blocked_app_alias(key):
+        return None
+    compact_key = key.replace("_", "")
+    dirs_to_scan: list[tuple[Path, int]] = (
+        [(Path(d), 2) for d in shortcut_dirs] if shortcut_dirs is not None else _safe_shortcut_dirs()
+    )
+
+    exact_matches: list[Path] = []
+    prefix_matches: list[Path] = []
+
+    def _scan(directory: Path, depth: int) -> None:
+        if depth <= 0:
+            return
+        try:
+            entries = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.is_dir() and depth > 1:
+                    _scan(entry, depth - 1)
+                    continue
+                if not entry.is_file() or entry.suffix.lower() != ".lnk":
+                    continue
+                stem_norm = _normalize_key(entry.stem)
+                if not stem_norm or _is_blocked_app_alias(stem_norm):
+                    continue
+                stem_compact = stem_norm.replace("_", "")
+                if stem_norm == key or stem_compact == compact_key:
+                    exact_matches.append(entry.resolve())
+                elif (
+                    len(key) >= 3
+                    and (
+                        stem_norm.startswith(f"{key}_")
+                        or stem_norm.endswith(f"_{key}")
+                        or stem_compact.startswith(compact_key)
+                    )
+                ):
+                    prefix_matches.append(entry.resolve())
+            except OSError:
+                continue
+
+    for base_dir, max_depth in dirs_to_scan:
+        _scan(base_dir, max_depth)
+        if exact_matches:
+            return exact_matches[0]
+
+    if prefix_matches:
+        return prefix_matches[0]
+    return None
+
+
 def _validate_app_executable(
     raw_target: str,
     *,
@@ -198,6 +324,8 @@ def _validate_app_executable(
     if candidate.is_file() and candidate.suffix.lower() in allowed_suffixes:
         resolved = candidate.resolve()
         if resolved.name.lower() in _BLOCKED_EXECUTABLES:
+            return None
+        if resolved.suffix.lower() == ".lnk" and _is_blocked_app_alias(_normalize_key(resolved.stem)):
             return None
         return resolved
 
@@ -609,23 +737,28 @@ def _default_get_system_status() -> dict[str, Any]:
 def _resolve_app(
     app_name: str,
     memory: JarvisMemory | None = None,
+    *,
+    shortcut_dirs: list[Path] | None = None,
 ) -> tuple[str | None, Path | None, list[str]]:
     key = _normalize_key(app_name)
     custom = _get_pref_shortcuts(memory, "app.")
     available = sorted(set(BUILTIN_APPS.keys()) | set(custom.keys()))
-    if not key:
+    if not key or _is_blocked_app_alias(key):
         return None, None, available
 
     if key in custom:
-        resolved = _validate_app_executable(custom[key], allow_env_template=False, allow_lnk=False)
+        resolved = _validate_app_executable(custom[key], allow_env_template=False, allow_lnk=True)
         if resolved is not None:
             return key, resolved, available
-        # If a stale/typo custom override fails validation, fall back to built-in candidates when available
+        # If a stale/typo custom override fails validation, fall back to built-in or Desktop shortcut
         if key in BUILTIN_APPS:
             for candidate in BUILTIN_APPS[key]:
                 fallback = _validate_app_executable(candidate, allow_env_template=True, allow_lnk=True)
                 if fallback is not None:
                     return key, fallback, available
+        discovered_custom = _discover_desktop_app_shortcut(key, shortcut_dirs=shortcut_dirs)
+        if discovered_custom is not None:
+            return key, discovered_custom, available
         return key, None, available
 
     if key in BUILTIN_APPS:
@@ -633,10 +766,23 @@ def _resolve_app(
             resolved = _validate_app_executable(candidate, allow_env_template=True, allow_lnk=True)
             if resolved is not None:
                 return key, resolved, available
+        discovered_builtin = _discover_desktop_app_shortcut(key, shortcut_dirs=shortcut_dirs)
+        if discovered_builtin is not None:
+            return key, discovered_builtin, available
         return key, None, available
+
+    # Auto-discover installed Desktop & Start Menu .lnk app shortcuts (safe non-shell apps only)
+    discovered = _discover_desktop_app_shortcut(key, shortcut_dirs=shortcut_dirs)
+    if discovered is not None:
+        return key, discovered, available
 
     return None, None, available
 
+
+BUILTIN_APP_URIS: dict[str, str] = {
+    "whatsapp": "whatsapp:",
+    "whatsapp_desktop": "whatsapp:",
+}
 
 BUILTIN_SETTINGS_URIS: dict[str, str] = {
     "sound_settings": "ms-settings:sound",
@@ -658,8 +804,9 @@ def open_app(
     *,
     dry_run: bool = True,
     launcher: Callable[[list[str]], None] | None = None,
+    shortcut_dirs: list[Path] | None = None,
 ) -> str:
-    """Launch an allowlisted Windows application or built-in Windows Settings page with shell=False."""
+    """Launch an allowlisted Windows application, Desktop/Start Menu .lnk shortcut, or built-in Windows Settings page with shell=False."""
     cleaned = app_name.strip()
     if not cleaned:
         return "Please tell me which app you want to open."
@@ -678,7 +825,19 @@ def open_app(
         except Exception as exc:
             return f"I couldn't open {settings_key.replace('_', ' ')}: {exc}"
 
-    matched_key, resolved, available = _resolve_app(cleaned, memory)
+    matched_key, resolved, available = _resolve_app(cleaned, memory, shortcut_dirs=shortcut_dirs)
+    if matched_key is None and settings_key in BUILTIN_APP_URIS:
+        uri = BUILTIN_APP_URIS[settings_key]
+        if dry_run:
+            return f"[DRY RUN] Would open desktop app '{settings_key}' ({uri})."
+        try:
+            if launcher is not None:
+                launcher([uri])
+            else:
+                os.startfile(uri)  # type: ignore[attr-defined]
+            return f"Opened app '{settings_key}'."
+        except Exception as exc:
+            return f"I couldn't open app '{settings_key}': {exc}"
     if matched_key is None:
         sample = ", ".join(available[:10])
         return (
@@ -971,7 +1130,7 @@ def open_website(
                         f"Website '{cleaned}' is not on the allowlist and no safe https:// homepage was found. "
                         f"Allowed websites include: {sample}."
                     )
-                _store_pending_website(alias, validated_preview, discovered_title or cleaned)
+                _cache_pending_website(alias, validated_preview, discovered_title or cleaned)
                 label = f"{discovered_title} ({validated_preview})" if discovered_title else validated_preview
                 return (
                     f"'{cleaned}' is not in your saved websites. I found {label}. "
@@ -1054,6 +1213,12 @@ def open_website(
         if search_url is None:
             return f"Could not construct a safe search URL for '{matched_key}'."
         url = search_url
+    elif autoplay_title is None and cleaned_query and matched_key not in BUILTIN_SEARCH_TEMPLATES:
+        return (
+            f"Website '{matched_key}' does not support search queries, so I did not open it. "
+            f"To search '{cleaned_query}' on Google in a new tab, call open_target(kind='website', name='google', query='{cleaned_query}'). "
+            f"Or to discover and confirm the official website for '{cleaned_query}', call open_target(kind='website', name='{cleaned_query}', confirm=false)."
+        )
 
     def _run() -> str:
         effective_opener(url)
@@ -1155,6 +1320,8 @@ def pc_control(
     launcher: Callable[[list[str]], None] | None = None,
     browser_opener: Callable[[str], None] | None = None,
     git_status_reader: Callable[[Path], str] | None = None,
+    audio_lister: Callable[[], list[dict[str, Any]]] | None = None,
+    audio_switcher: Callable[[str], None] | None = None,
 ) -> str:
     """Unified safe Windows PC control (status, volume, mute, media, coding_mode, deep_work, wrap_up, minimize_all, lock_screen)."""
     normalized = _normalize_key(action)
@@ -1175,6 +1342,86 @@ def pc_control(
     effective_combo_sender = combo_sender or send_key_combo
     effective_launcher = launcher or _default_launch_process
     effective_git_reader = git_status_reader or _default_read_git_status
+    effective_audio_lister = audio_lister or _default_list_audio_devices
+    effective_audio_switcher = audio_switcher or _default_set_audio_device
+
+    # Read-only audio device listing
+    if normalized in {"list_audio_devices", "audio_devices", "list_audio", "list_audio_outputs"}:
+        try:
+            devices = effective_audio_lister()
+        except Exception as exc:
+            return f"Could not list audio output devices: {exc}"
+        if not devices:
+            return "No active Windows audio output devices found."
+        formatted = "; ".join(
+            f"{d.get('name', 'Unknown')} [{d.get('kind', 'other')}]"
+            + (" (default)" if d.get("is_default") else "")
+            for d in devices
+        )
+        return f"Active audio output devices: {formatted}."
+
+    if normalized in {
+        "switch_audio_bluetooth",
+        "audio_bluetooth",
+        "bluetooth_audio",
+        "switch_to_bluetooth",
+        "use_bluetooth",
+        "bluetooth",
+    }:
+        try:
+            devices = effective_audio_lister()
+        except Exception as exc:
+            return f"Could not inspect Windows audio devices: {exc}"
+        chosen = select_audio_device(devices, "bluetooth")
+        if chosen is None:
+            names = ", ".join(str(d.get("name", "")) for d in devices) or "none"
+            return (
+                f"No active Bluetooth audio output device was found (active outputs: {names}). "
+                "Make sure your Bluetooth earbuds/headphones are connected in Windows Bluetooth settings."
+            )
+        dev_id = str(chosen["id"])
+        dev_name = str(chosen["name"])
+
+        def _run_bt() -> str:
+            effective_audio_switcher(dev_id)
+            return f"Switched audio output to Bluetooth: {dev_name}."
+
+        return _execute_guarded(
+            dry_run=dry_run,
+            description=f"switch audio output to Bluetooth ({dev_name})",
+            action_fn=_run_bt,
+        )
+
+    if normalized in {
+        "switch_audio_speakers",
+        "audio_speakers",
+        "audio_pc",
+        "pc_audio",
+        "switch_to_pc",
+        "switch_to_speakers",
+        "use_speakers",
+        "speakers",
+    }:
+        try:
+            devices = effective_audio_lister()
+        except Exception as exc:
+            return f"Could not inspect Windows audio devices: {exc}"
+        chosen = select_audio_device(devices, "speakers")
+        if chosen is None:
+            names = ", ".join(str(d.get("name", "")) for d in devices) or "none"
+            return f"No active PC speaker output device was found (active outputs: {names})."
+        dev_id = str(chosen["id"])
+        dev_name = str(chosen["name"])
+
+        def _run_speakers() -> str:
+            effective_audio_switcher(dev_id)
+            return f"Switched audio output to PC speakers: {dev_name}."
+
+        return _execute_guarded(
+            dry_run=dry_run,
+            description=f"switch audio output to PC speakers ({dev_name})",
+            action_fn=_run_speakers,
+        )
 
     # Read-only status runs safely even when DRY_RUN=true
     if normalized in {"status", "system_status", "get_system_status"}:
@@ -1446,7 +1693,7 @@ def pc_control(
 
     return (
         f"Unknown PC control action '{action}'. "
-        "Supported actions: status, set_volume, mute, unmute, "
+        "Supported actions: status, set_volume, mute, unmute, switch_audio_bluetooth, switch_audio_speakers, list_audio_devices, "
         "media_play_pause, media_next, media_prev, coding_mode, deep_work, wrap_up, "
         "minimize_window, minimize_all, close_window, lock_screen, list_shortcuts, or any allowlisted shortcut."
     )

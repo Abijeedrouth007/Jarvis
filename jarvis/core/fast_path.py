@@ -179,9 +179,51 @@ _MEDIA_PREV_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 6. Coding mode
+# 6. Coding mode & Busy mode
 _CODING_MODE_RE = re.compile(
     r"^(?:(?:start|enter|launch|enable|activate|open|turn\s+on)\s+)?coding\s+mode$",
+    re.IGNORECASE,
+)
+_BUSY_ON_RE = re.compile(
+    r"^(?:"
+    r"(?:turn\s+on|enable|activate|start|set)\s+(?:my\s+)?busy\s+mode(?:\s+(?:on|for|because)\s*(?P<reason1>.+))?"
+    r"|busy\s+mode\s+on(?:\s+(?:for|because|-)\s*(?P<reason2>.+))?"
+    r"|i(?:'m|\s+am)\s+busy(?:\s+(?:right\s+now|now))?(?:\s+(?:in|with|for)\s+(?P<reason3>.+))?"
+    r")$",
+    re.IGNORECASE,
+)
+_BUSY_OFF_RE = re.compile(
+    r"^(?:"
+    r"(?:turn\s+off|disable|deactivate|stop|exit|end)\s+(?:my\s+)?busy\s+mode"
+    r"|busy\s+mode\s+off"
+    r"|i(?:'m|\s+am)\s+(?:not\s+busy|free|available)(?:\s+(?:right\s+now|now))?"
+    r")$",
+    re.IGNORECASE,
+)
+_BUSY_STATUS_RE = re.compile(
+    r"^(?:"
+    r"(?:check|show|get)\s+(?:my\s+)?busy\s+(?:mode|status)"
+    r"|busy\s+(?:mode\s+)?status"
+    r"|(?:is|am)\s+(?:my\s+|i\s+in\s+)?busy\s+mode(?:\s+on)?"
+    r")$",
+    re.IGNORECASE,
+)
+_CALL_MODE_VOICEMAIL_RE = re.compile(
+    r"^(?:"
+    r"(?:switch|set|change)\s+(?:call\s+mode|calls?)\s+(?:to\s+)?(?:voicemail|record(?:ing)?|fallback|twilio)"
+    r"|(?:use|enable|turn\s+on)\s+(?:voicemail|record(?:ing)?|fallback)\s+(?:call\s+)?mode"
+    r")$",
+    re.IGNORECASE,
+)
+_CALL_MODE_ELEVENLABS_RE = re.compile(
+    r"^(?:"
+    r"(?:switch|set|change)\s+(?:call\s+mode|calls?)\s+(?:to\s+)?(?:eleven\s*labs|ai\s+receptionist|ai)"
+    r"|(?:use|enable|turn\s+on)\s+(?:eleven\s*labs|ai\s+receptionist)\s+(?:call\s+)?mode"
+    r")$",
+    re.IGNORECASE,
+)
+_CALL_MODE_STATUS_RE = re.compile(
+    r"^(?:(?:check|show|get)\s+)?(?:my\s+)?call\s+mode(?:\s+status)?$",
     re.IGNORECASE,
 )
 
@@ -289,8 +331,13 @@ _DEEP_RESEARCH_RE = re.compile(
 _MINIMIZE_ALL_RE = re.compile(
     r"^(?:"
     r"minimi[sz]e\s+(?:all\s+)?(?:the\s+|my\s+)?(?:windows|screens|tabs|apps)"
+    r"|minimi[sz]e\s+all"
     r"|show\s+(?:the\s+|my\s+)?desktop"
     r")$",
+    re.IGNORECASE,
+)
+_MINIMIZE_WINDOW_RE = re.compile(
+    r"^minimi[sz]e\s+(?:the\s+|this\s+|my\s+|current\s+|active\s+)?(?:window|screen|app)$",
     re.IGNORECASE,
 )
 _CHROME_NEW_TAB_RE = re.compile(
@@ -406,9 +453,33 @@ def route_fast_path(raw: str) -> tuple[str, dict[str, object]] | None:
     if _MEDIA_PREV_RE.match(text):
         return "pc_control", {"action": "media_prev"}
 
-    # 6. Coding mode & Named Protocols (deep_work, wrap_up)
+    # 6. Coding mode, Busy mode & Named Protocols (deep_work, wrap_up)
     if _CODING_MODE_RE.match(text):
         return "pc_control", {"action": "coding_mode"}
+    m_busy_on = _BUSY_ON_RE.match(text)
+    if m_busy_on:
+        reason = (
+            m_busy_on.group("reason1")
+            or m_busy_on.group("reason2")
+            or m_busy_on.group("reason3")
+            or ""
+        ).strip()
+        if reason.lower() in {"on", "now", "right now"}:
+            reason = ""
+        payload_busy: dict[str, object] = {"busy": True}
+        if reason:
+            payload_busy["reason"] = reason
+        return "trigger_n8n_automation", {"action": "set_busy_mode", "payload": payload_busy}
+    if _BUSY_OFF_RE.match(text):
+        return "trigger_n8n_automation", {"action": "set_busy_mode", "payload": {"busy": False}}
+    if _BUSY_STATUS_RE.match(text):
+        return "trigger_n8n_automation", {"action": "get_busy_mode"}
+    if _CALL_MODE_VOICEMAIL_RE.match(text):
+        return "trigger_n8n_automation", {"action": "set_call_mode", "payload": {"mode": "voicemail"}}
+    if _CALL_MODE_ELEVENLABS_RE.match(text):
+        return "trigger_n8n_automation", {"action": "set_call_mode", "payload": {"mode": "elevenlabs"}}
+    if _CALL_MODE_STATUS_RE.match(text):
+        return "trigger_n8n_automation", {"action": "get_call_mode"}
     m_deep = _DEEP_WORK_RE.match(text)
     if m_deep:
         params: dict[str, object] = {"action": "deep_work"}
@@ -436,6 +507,8 @@ def route_fast_path(raw: str) -> tuple[str, dict[str, object]] | None:
             return "screen_cursor", {"target": hover_target, "action": "move"}
     if _MINIMIZE_ALL_RE.match(text):
         return "pc_control", {"action": "minimize_all"}
+    if _MINIMIZE_WINDOW_RE.match(text):
+        return "pc_control", {"action": "minimize_window"}
     if _LOCK_SCREEN_RE.match(text):
         return "pc_control", {"action": "lock_screen", "confirm": False}
 

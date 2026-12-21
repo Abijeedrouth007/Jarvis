@@ -1,0 +1,79 @@
+# Lean default stack: boots ONLY `gateway` + `coder` (~1.2 GB, <1.5 GB RAM).
+# Heavy upstream repos are opt-in profiles so free-tier Codespaces (32 GB / 60h) stay fast:
+#   docker compose up -d                       -> gateway + coder (default)
+#   docker compose --profile brain up -d       -> + letta-ai/letta
+#   docker compose --profile vision up -d      -> + microsoft/OmniParser (external GPU recommended)
+#   docker compose --profile desktop up -d     -> + isolated Linux sandbox desktop (noVNC)
+
+networks:
+  jarvis_internal:
+    driver: bridge
+    internal: false
+
+volumes:
+  letta_data:
+  coder_workspaces:
+
+services:
+  gateway:
+    image: python:3.12-slim
+    container_name: jarvis-cloud-gateway
+    working_dir: /app
+    volumes:
+      - ./gateway.py:/app/gateway.py:ro
+    command: ["python3", "/app/gateway.py"]
+    ports:
+      - "8080:8080"
+    environment:
+      - JARVIS_CLOUD_TOKEN=${JARVIS_CLOUD_TOKEN:?Set a >=32 char JARVIS_CLOUD_TOKEN}
+      - JARVIS_ALLOWED_GITHUB_REPO=${JARVIS_ALLOWED_GITHUB_REPO:?Set owner/repo allowlist}
+      - JARVIS_CLOUD_CODER_URL=http://coder:8081
+      - JARVIS_CLOUD_BRAIN_URL=http://letta:8283
+      - JARVIS_CLOUD_VISION_URL=http://omniparser:8082
+      - JARVIS_CLOUD_DESKTOP_URL=http://sandbox-pc:8083
+    networks:
+      - jarvis_internal
+    restart: unless-stopped
+
+  coder:
+    image: python:3.12-slim
+    container_name: jarvis-cloud-coder
+    working_dir: /workspace
+    volumes:
+      - coder_workspaces:/workspace
+    environment:
+      - GITHUB_TOKEN=${JARVIS_CLOUD_GITHUB_PAT:-}
+      - JARVIS_ALLOWED_GITHUB_REPO=${JARVIS_ALLOWED_GITHUB_REPO:-}
+      - JARVIS_BRANCH_PREFIX=jarvis-cloud/
+    command: ["sh", "-c", "pip install --no-cache-dir aider-chat && tail -f /dev/null"]
+    networks:
+      - jarvis_internal
+    restart: unless-stopped
+
+  letta:
+    image: letta/letta:latest
+    profiles: ["brain"]
+    container_name: jarvis-cloud-letta
+    volumes:
+      - letta_data:/root/.letta
+    networks:
+      - jarvis_internal
+    restart: unless-stopped
+
+  omniparser:
+    image: python:3.11-slim
+    profiles: ["vision"]
+    container_name: jarvis-cloud-omniparser
+    command: ["sh", "-c", "echo 'Mount/build microsoft/OmniParser on an external GPU host' && tail -f /dev/null"]
+    networks:
+      - jarvis_internal
+    restart: unless-stopped
+
+  sandbox-pc:
+    image: dorowu/ubuntu-desktop-lxde-vnc:latest
+    profiles: ["desktop"]
+    container_name: jarvis-cloud-sandbox-pc
+    shm_size: "1gb"
+    networks:
+      - jarvis_internal
+    restart: unless-stopped

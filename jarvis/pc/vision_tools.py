@@ -818,12 +818,14 @@ def _call_gemini(
     primary_model = (model_override or "").strip() or _resolve_vision_model()
     models_to_try = tuple(dict.fromkeys((primary_model, *GEMINI_FALLBACK_MODELS)))
     last_err: str | None = None
-    deadline = time.monotonic() + max(4.0, float(timeout) * 1.6)
+    deadline = time.monotonic() + min(12.0, max(4.0, float(timeout)))
     for idx, model_name in enumerate(models_to_try):
         is_last = idx == len(models_to_try) - 1
-        remaining = max(3.0, deadline - time.monotonic())
-        primary_cap = 16.0 if float(timeout) >= 16.0 else 12.0
-        fallback_cap = 14.0 if float(timeout) >= 16.0 else 11.0
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:
+            break
+        primary_cap = 6.5 if float(timeout) >= 10.0 else 5.0
+        fallback_cap = 5.0 if float(timeout) >= 10.0 else 4.0
         attempt_timeout = min(float(timeout), remaining, primary_cap if idx == 0 else fallback_cap)
         endpoint = GEMINI_ENDPOINT if model_name == GEMINI_MODEL else _gemini_endpoint(model_name)
         gen_config: dict[str, Any] = {

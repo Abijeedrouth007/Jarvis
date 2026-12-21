@@ -76,10 +76,25 @@ VALID_ACTIONS = frozenset(
         "reload_voice",
         "start_telegram",
         "stop_telegram",
+        "sync_mobile_bridge",
         "stop_all",
         "set_config",
     }
 )
+
+
+def _resolve_mobile_app_url(env: dict[str, str] | None = None) -> str:
+    """Derive the live Mobile Companion PWA URL (/app) from N8N_CALL_BUSY_WEBHOOK_URL."""
+    from urllib.parse import urlparse
+
+    source = env if env is not None else os.environ
+    raw = (source.get("N8N_CALL_BUSY_WEBHOOK_URL") or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/app"
+    return ""
 
 
 def guard_windowless_stdio(log_path: Path | None = None) -> None:
@@ -521,6 +536,7 @@ class JarvisProcessManager:
         backend: str | None = None,
         mode: str | None = None,
         dry_run: bool | None = None,
+        restart_running: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             changed: list[str] = []
@@ -553,9 +569,27 @@ class JarvisProcessManager:
                     changed.append(f"dry_run={self.dry_run}")
             if changed:
                 self._log("launcher", f"Updated settings: {', '.join(changed)}.")
+            reloaded: list[str] = []
+            if changed and restart_running:
+                if self._voice.is_running():
+                    profile = self._voice.profile
+                    if backend is not None and profile in {"voice_live", "voice_elevenlabs"}:
+                        profile = f"voice_{self.backend}"
+                    elif profile not in VOICE_PROFILES:
+                        profile = f"voice_{self.backend}"
+                    self.start_voice(profile)
+                    reloaded.append("voice")
+                if self._telegram.is_running() and (mode is not None or dry_run is not None):
+                    self._stop_slot(self._telegram)
+                    self.start_telegram()
+                    reloaded.append("telegram")
+            msg = f"Settings updated ({', '.join(changed)})." if changed else "Settings unchanged."
+            if reloaded:
+                msg += f" Reloaded {', '.join(reloaded)} to apply immediately."
             return {
                 "ok": True,
-                "message": f"Settings updated ({', '.join(changed)})." if changed else "Settings unchanged.",
+                "message": msg,
+                "reloaded": reloaded,
                 "status": self.status(),
             }
 
@@ -622,7 +656,12 @@ class JarvisProcessManager:
             return {"ok": False, "message": f"Unknown action: {action}", "status": self.status()}
 
         if backend is not None or mode is not None or dry_run is not None:
-            cfg = self.update_config(backend=backend, mode=mode, dry_run=dry_run)
+            cfg = self.update_config(
+                backend=backend,
+                mode=mode,
+                dry_run=dry_run,
+                restart_running=(act == "set_config"),
+            )
             if not cfg["ok"]:
                 return cfg
             if act == "set_config":
@@ -650,9 +689,94 @@ class JarvisProcessManager:
             return self.start_telegram()
         if act == "stop_telegram":
             return self.stop_telegram()
+        if act == "sync_mobile_bridge":
+            return self.sync_mobile_bridge()
         if act == "stop_all":
             return self.stop_all()
         return {"ok": False, "message": f"Unhandled action: {act}", "status": self.status()}
+
+    def execute_mobile_commands(self, queued_commands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Execute drained Mobile Jarvis PC commands safely via fast_path/text router + client_tools."""
+        if not queued_commands:
+            return []
+        import re as _re
+        from jarvis.core.fast_path import route_fast_path
+        from voice_assistant import parse_text_command
+
+        suffix_re = _re.compile(
+            r"\s+(?:on\s+(?:my\s+)?(?:pc|computer|laptop|desktop)|for\s+me)\s*[.!?]*$",
+            _re.IGNORECASE,
+        )
+        results: list[dict[str, Any]] = []
+        trace_logger = TraceLogger(self.logs_dir / "trace.jsonl")
+        with JarvisMemory(self.memory_path) as mem:
+            client_tools = create_client_tools(
+                mem,
+                trace_logger=trace_logger,
+                dry_run=self.dry_run,
+                mode=self.mode,
+                text_mode=True,
+            )
+            try:
+                executor = make_sync_client_tool_executor(client_tools)
+                # Worker prepends newest first; execute oldest-first (FIFO)
+                for item in reversed(list(queued_commands)):
+                    cmd_id = str(item.get("id") or "")
+                    raw_cmd = str(item.get("command") or "").strip()
+                    if not raw_cmd:
+                        continue
+                    cleaned_cmd = suffix_re.sub("", raw_cmd).strip() or raw_cmd
+                    routed = route_fast_path(cleaned_cmd)
+                    if routed is None:
+                        try:
+                            routed = parse_text_command(cleaned_cmd)
+                        except Exception:
+                            routed = None
+                    if routed is None:
+                        msg = f"Ignored unrecognized mobile PC command: '{raw_cmd}'"
+                        self._log("mobile", msg)
+                        results.append({"id": cmd_id, "command": raw_cmd, "ok": False, "output": msg})
+                        continue
+                    tool_name, params = routed
+                    try:
+                        out = executor(tool_name, dict(params))
+                        ok = True
+                    except Exception as exc:
+                        out = f"Failed to run {tool_name}: {exc}"
+                        ok = False
+                    self._log("mobile", f"Mobile PC cmd '{raw_cmd}' -> {tool_name}: {out}")
+                    results.append(
+                        {"id": cmd_id, "command": raw_cmd, "tool": tool_name, "ok": ok, "output": out}
+                    )
+            finally:
+                client_tools.stop()
+        return results
+
+    def sync_mobile_bridge(self) -> dict[str, Any]:
+        """Push PC online heartbeat to Mobile Companion Worker, execute queued PC commands, and pull Call Control."""
+        from jarvis.core.busy_mode import pull_remote_call_state, send_pc_heartbeat
+
+        hb_ok, drained = send_pc_heartbeat(drain_queue=True)
+        executed = self.execute_mobile_commands(drained) if (hb_ok and drained) else []
+        pulled_mode = ""
+        if self.memory_path.exists():
+            with JarvisMemory(self.memory_path) as mem:
+                _ok, state = pull_remote_call_state(mem)
+                pulled_mode = str(state.get("call_control_mode") or "off")
+        if hb_ok:
+            extra = f" | executed {len(executed)}/{len(drained)} queued PC command(s)" if drained else ""
+            msg = f"Mobile App synced (PC ONLINE, Call Control={pulled_mode or 'off'}{extra})."
+            self._log("mobile", msg)
+            return {
+                "ok": True,
+                "message": msg,
+                "drained": drained,
+                "executed": executed,
+                "status": self.status(),
+            }
+        msg = "Could not reach Mobile App Worker. Check N8N_CALL_BUSY_WEBHOOK_URL in .env."
+        self._log("mobile", msg)
+        return {"ok": False, "message": msg, "drained": [], "executed": [], "status": self.status()}
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -667,6 +791,10 @@ class JarvisProcessManager:
                     "dry_run": self.dry_run,
                 },
                 "env_ready": _read_env_readiness(),
+                "mobile_app": {
+                    "url": _resolve_mobile_app_url(),
+                    "configured": bool(_resolve_mobile_app_url()),
+                },
                 "launcher_uptime_secs": round(time.time() - self._started_at, 1),
                 "url": self.launcher_url,
             }
@@ -1114,11 +1242,35 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Open the Jarvis Control Page window immediately.",
     )
+    parser.add_argument(
+        "--restart",
+        action="store_true",
+        help="Stop any existing background launcher PID and start a fresh instance.",
+    )
     args = parser.parse_args(argv)
 
     load_dotenv(PROJECT_ROOT / ".env")
     port = args.port or int(os.getenv("JARVIS_LAUNCHER_PORT") or DEFAULT_PORT)
     url = f"http://{DEFAULT_HOST}:{port}"
+
+    if args.restart and PID_FILE.exists():
+        try:
+            old_pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+            if old_pid != os.getpid() and _pid_is_alive(old_pid):
+                if sys.platform == "win32":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(old_pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5.0,
+                        check=False,
+                    )
+                else:
+                    os.kill(old_pid, 15)
+                time.sleep(0.8)
+        except Exception:
+            pass
+        release_pid_lock(PID_FILE)
 
     # Single-instance check (health probe + PID lock): bring up existing Control Page instead of duplicating.
     if is_launcher_running(url):
@@ -1226,6 +1378,36 @@ def main(argv: list[str] | None = None) -> None:
                 return
 
     threading.Thread(target=_mail_monitor_loop, name="jarvis-mail-monitor", daemon=True).start()
+
+    def _mobile_heartbeat_loop() -> None:
+        from jarvis.core.busy_mode import pull_remote_call_state, send_pc_heartbeat
+        from jarvis.core.memory import JarvisMemory
+
+        if profile_stop_evt.wait(2.0):
+            return
+        tick = 0
+        announced_online = False
+        while not profile_stop_evt.is_set():
+            try:
+                hb_ok, drained = send_pc_heartbeat(drain_queue=True)
+                if hb_ok and not announced_online:
+                    announced_online = True
+                    manager._log("mobile", "Mobile bridge heartbeat active (8s poll, PC ONLINE).")
+                if hb_ok and drained:
+                    manager.execute_mobile_commands(drained)
+                if tick % 5 == 0 and manager.memory_path.exists():
+                    mem = JarvisMemory(manager.memory_path)
+                    try:
+                        pull_remote_call_state(mem)
+                    finally:
+                        mem.close()
+            except Exception as exc:
+                manager._log("mobile", f"Mobile bridge poll error: {exc}")
+            tick += 1
+            if profile_stop_evt.wait(8.0):
+                return
+
+    threading.Thread(target=_mobile_heartbeat_loop, name="jarvis-mobile-heartbeat", daemon=True).start()
 
     try:
         server.serve_forever(poll_interval=0.5)

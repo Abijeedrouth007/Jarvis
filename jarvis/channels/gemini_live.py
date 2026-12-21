@@ -9,8 +9,14 @@ import time
 from typing import Any, Callable
 
 from jarvis.core.audio_cues import play_listening_chime
-from jarvis.core.trace import TraceLogger
-from jarvis.pc.vision_tools import capture_screen_jpeg
+from jarvis.core.trace import TraceLogger, is_dry_run_enabled
+from jarvis.pc.audio_routing import register_audio_output_refresh_hook
+from jarvis.pc.vision_tools import (
+    _is_sensitive_screen_context,
+    capture_screen_jpeg,
+    format_active_window_context,
+    get_active_window_info,
+)
 from jarvis.channels.wake_word import matches_sleep_phrase, matches_stop_phrase
 
 DEFAULT_GEMINI_LIVE_MODEL = "gemini-4-live"
@@ -19,10 +25,10 @@ DEFAULT_SCREEN_WATCH_TIMEOUT_SECS = 90.0
 DEFAULT_SCREEN_FPS = 1.0
 INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
-INPUT_BLOCKSIZE = 1600  # 100ms @ 16kHz
-OUTPUT_BLOCKSIZE = 1200  # 50ms @ 24kHz
+INPUT_BLOCKSIZE = 800  # 50ms @ 16kHz (low-latency streaming)
+OUTPUT_BLOCKSIZE = 480  # 20ms @ 24kHz (fast playback & barge-in)
 
-# State-changing, gated, and vision tools that MUST run BLOCKING so Gemini waits for real tool output.
+# Fast state-changing & gated tools that run BLOCKING so Gemini waits for real tool output.
 BLOCKING_TOOLS: frozenset[str] = frozenset(
     {
         "manage_notes",
@@ -34,11 +40,20 @@ BLOCKING_TOOLS: frozenset[str] = frozenset(
         "read_clipboard",
         "ask_screen",
         "screen_cursor",
-        "delegate_task",
         "manage_task_plan",
+        "handoff_gemini_task",
+        "stage_whatsapp_draft_pc",
+    }
+)
+
+# Slow background tools executed asynchronously by Agent-2 workers (NON_BLOCKING + WHEN_IDLE)
+# so Agent-1 stays continuously listening and responsive without ever dropping the live WebSocket.
+NON_BLOCKING_TOOLS: frozenset[str] = frozenset(
+    {
+        "web_search",
+        "delegate_task",
         "manage_skills",
         "trigger_n8n_automation",
-        "handoff_gemini_task",
     }
 )
 
@@ -97,17 +112,23 @@ TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
     },
     "open_target": {
         "description": (
-            "Open an allowlisted Windows app (kind='app'), local folder (kind='folder', or list_only=true), "
-            "or HTTPS website (kind='website', with optional query/autoplay=true on youtube_music/youtube, "
-            "or confirm=false first to discover and save an unknown web app)."
+            "Open an installed Windows desktop app (kind='app' — automatically discovers Desktop & Start Menu apps like "
+            "WhatsApp, CapCut, Zoom, WPS Office, Antigravity, Spotify, Chrome, VS Code, plus saved app.* shortcuts; "
+            "always use kind='app', name='whatsapp' for 'Open WhatsApp' unless the user explicitly asks for WhatsApp Web), "
+            "local folder (kind='folder', including desktop, documents, downloads, pictures, videos, music, jarvis, or list_only=true), "
+            "or HTTPS website (kind='website'). To search Google in a browser tab, ALWAYS use kind='website', "
+            "name='google', query='<search terms>'—NEVER substitute an unrelated saved shortcut like google_ai_studio. "
+            "To open an unknown website by name, pass kind='website', name='<exact site name>', "
+            "confirm=false first so Jarvis finds the official URL and asks the user 'Is this the website you need?' before opening with confirm=true. "
+            "Supports autoplay=true on youtube_music/youtube."
         ),
         "properties": {
             "kind": {"type": "STRING", "description": "One of: 'app', 'folder', or 'website'."},
-            "name": {"type": "STRING", "description": "Allowlisted app, folder, or website alias (e.g. chrome, downloads, github, youtube_music)."},
+            "name": {"type": "STRING", "description": "Allowlisted app, folder, or website alias (use 'google' for browser Google search, or the exact requested site name)."},
             "list_only": {"type": "BOOLEAN", "description": "For kind='folder': true to list files read-only instead of opening File Explorer."},
-            "query": {"type": "STRING", "description": "For kind='website': optional search or song query."},
+            "query": {"type": "STRING", "description": "For kind='website': search query (supported on google, youtube, youtube_music, wikipedia, github)."},
             "autoplay": {"type": "BOOLEAN", "description": "For kind='website': true to directly play top YouTube Music/YouTube result."},
-            "confirm": {"type": "BOOLEAN", "description": "For unknown websites: false first to preview, true only after user confirms."},
+            "confirm": {"type": "BOOLEAN", "description": "For unknown websites: false first to preview and ask user, true only after user confirms."},
         },
         "required": ["kind", "name"],
     },
@@ -142,6 +163,8 @@ TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
     "pc_control": {
         "description": (
             "Control Windows PC safely: status, set_volume (0-100), mute, unmute, "
+            "switch_audio_bluetooth (switch Windows & Jarvis audio output to Bluetooth earbuds/headphones), "
+            "switch_audio_speakers (switch audio output back to PC speakers), list_audio_devices, "
             "media_play_pause, media_next, media_prev, coding_mode, deep_work, wrap_up, "
             "minimize_window, minimize_all, close_window, close_tab, new_tab, address_bar, "
             "select_all (Ctrl+A), copy (Ctrl+C), copy_all (Ctrl+A then Ctrl+C), paste (Ctrl+V), "
@@ -312,6 +335,32 @@ TOOL_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
         },
         "required": ["action"],
     },
+    "stage_whatsapp_draft_pc": {
+        "description": (
+            "Open a pre-filled WhatsApp Desktop composer on Windows, and optionally send the message "
+            "after explicit user confirmation. By default (send=false) it stages a draft only. "
+            "To send the message (press Enter or click Send via cursor control), ALWAYS call with "
+            "send=true, confirm=false first to ask the user for confirmation, and only pass "
+            "send=true, confirm=true (optionally use_cursor=true) after explicit user confirmation."
+        ),
+        "properties": {
+            "to": {"type": "STRING", "description": "Recipient phone number (e.g., '+91 62811 88133') or saved contact alias."},
+            "message": {"type": "STRING", "description": "Message text to pre-fill (and optionally send) in WhatsApp Desktop."},
+            "send": {
+                "type": "BOOLEAN",
+                "description": "Set false (default) to stage a draft only, or true to actually send after confirmation.",
+            },
+            "confirm": {
+                "type": "BOOLEAN",
+                "description": "Must be false first when send=true; set true only after the user explicitly confirms sending.",
+            },
+            "use_cursor": {
+                "type": "BOOLEAN",
+                "description": "Optional: when send=true and confirm=true, click the WhatsApp Send button using screen_cursor (falls back to Enter if needed).",
+            },
+        },
+        "required": ["to", "message"],
+    },
     "handoff_gemini_task": {
         "description": (
             "Stage & Release handoff to Consumer Gemini Task Mode (https://gemini.google.com/app) for cloud, "
@@ -428,6 +477,10 @@ def build_gemini_tool_declarations(
         }
         if include_behavior and name in BLOCKING_TOOLS:
             decl_kwargs["behavior"] = types.Behavior.BLOCKING
+        elif include_behavior and name in NON_BLOCKING_TOOLS:
+            non_blocking = getattr(types.Behavior, "NON_BLOCKING", None)
+            if non_blocking is not None:
+                decl_kwargs["behavior"] = non_blocking
         declarations.append(types.FunctionDeclaration(**decl_kwargs))
 
     return declarations
@@ -451,6 +504,24 @@ def build_live_connect_config(
 
     tools_list = [types.Tool(function_declarations=declarations)] if declarations else []
 
+    extra_kwargs: dict[str, Any] = {}
+    rt_cls = getattr(types, "RealtimeInputConfig", None)
+    aad_cls = getattr(types, "AutomaticActivityDetection", None)
+    end_sens_enum = getattr(types, "EndSensitivity", None)
+    if rt_cls is not None and aad_cls is not None:
+        try:
+            aad_kwargs: dict[str, Any] = {
+                "silence_duration_ms": 450,
+                "prefix_padding_ms": 100,
+            }
+            if end_sens_enum is not None and hasattr(end_sens_enum, "END_SENSITIVITY_HIGH"):
+                aad_kwargs["end_of_speech_sensitivity"] = end_sens_enum.END_SENSITIVITY_HIGH
+            extra_kwargs["realtime_input_config"] = rt_cls(
+                automatic_activity_detection=aad_cls(**aad_kwargs)
+            )
+        except Exception:
+            pass
+
     return types.LiveConnectConfig(
         response_modalities=["AUDIO"],
         system_instruction=system_prompt,
@@ -467,6 +538,7 @@ def build_live_connect_config(
         session_resumption=types.SessionResumptionConfig(handle=resumption_handle),
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
+        **extra_kwargs,
     )
 
 
@@ -524,11 +596,42 @@ class LiveAudioBridge:
     def __init__(self) -> None:
         self.output_queue: queue.Queue[bytes] = queue.Queue(maxsize=256)
         self.should_stop = threading.Event()
+        self._rebind_output_event = threading.Event()
+        self._unregister_audio_hook: Callable[[], None] | None = None
         self._flush_gen = 0
         self._in_stream = None
         self._out_stream = None
         self._output_thread: threading.Thread | None = None
         self._running = False
+
+    def request_output_rebind(self) -> None:
+        """Signal the output worker to re-open the playback stream on the new Windows default audio device."""
+        self._rebind_output_event.set()
+
+    def _rebind_output_stream(self) -> None:
+        try:
+            import sounddevice as sd
+        except Exception:
+            return
+        if self._out_stream is not None:
+            try:
+                self._out_stream.stop()
+                self._out_stream.close()
+            except Exception:
+                pass
+            self._out_stream = None
+        try:
+            new_stream = sd.RawOutputStream(
+                samplerate=OUTPUT_SAMPLE_RATE,
+                blocksize=OUTPUT_BLOCKSIZE,
+                channels=1,
+                dtype="int16",
+            )
+            new_stream.start()
+            self._out_stream = new_stream
+            print("[Audio] Rebound live voice output stream to new default Windows device.")
+        except Exception as exc:
+            print(f"[Audio] Could not rebind live voice output stream: {exc}")
 
     def start(self, loop: asyncio.AbstractEventLoop, mic_queue: asyncio.Queue[bytes]) -> None:
         import sounddevice as sd
@@ -572,6 +675,7 @@ class LiveAudioBridge:
             self._in_stream.start()
             self._out_stream.start()
             self._output_thread.start()
+            self._unregister_audio_hook = register_audio_output_refresh_hook(self.request_output_rebind)
             self._running = True
         except Exception:
             self.stop()
@@ -607,8 +711,14 @@ class LiveAudioBridge:
     def _output_worker(self) -> None:
         slice_bytes = OUTPUT_BLOCKSIZE * 2
         while not self.should_stop.is_set():
+            if self._rebind_output_event.is_set():
+                self._rebind_output_event.clear()
+                self._rebind_output_stream()
             try:
                 chunk = self.output_queue.get(timeout=0.1)
+                if self._rebind_output_event.is_set():
+                    self._rebind_output_event.clear()
+                    self._rebind_output_stream()
                 gen = self._flush_gen
                 usable = len(chunk) - (len(chunk) % 2)
                 if usable <= 0 or self._out_stream is None:
@@ -625,6 +735,12 @@ class LiveAudioBridge:
 
     def stop(self) -> None:
         self.should_stop.set()
+        if self._unregister_audio_hook is not None:
+            try:
+                self._unregister_audio_hook()
+            except Exception:
+                pass
+            self._unregister_audio_hook = None
         self.flush_output()
         if self._output_thread is not None:
             self._output_thread.join(timeout=2.0)
@@ -675,6 +791,8 @@ class LiveSessionRunner:
         self.latest_resumption_handle: str | None = None
         self._user_tx_buf: list[str] = []
         self._agent_tx_buf: list[str] = []
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self.live_vision_enabled = True
 
     def _flush_user_transcript(self) -> str:
         text = "".join(self._user_tx_buf).strip()
@@ -740,22 +858,114 @@ class LiveSessionRunner:
         )
         return True
 
-    async def handle_tool_call(self, session: Any, tool_call: Any) -> list[Any]:
-        """Execute function calls via tools.py while gating all realtime input to prevent WebSocket 1008."""
+    async def _run_non_blocking_tool(
+        self,
+        session: Any,
+        *,
+        name: str,
+        call_id: Any,
+        args: dict[str, Any],
+    ) -> None:
+        """Agent-2 background worker: executes a slow tool without blocking Agent-1 audio/conversation."""
         _, types = _import_genai()
+        try:
+            output = str(await self.client_tools.handle(name, args))
+        except Exception as exc:
+            output = f"Sorry, I ran into an error while running {name}: {exc}"
+        resp_kwargs: dict[str, Any] = {
+            "id": call_id,
+            "name": name,
+            "response": {"result": output},
+        }
+        sched_enum = getattr(types, "FunctionResponseScheduling", None)
+        when_idle = getattr(sched_enum, "WHEN_IDLE", None) if sched_enum is not None else None
+        if when_idle is not None:
+            resp_kwargs["scheduling"] = when_idle
+        try:
+            await session.send_tool_response(function_responses=[types.FunctionResponse(**resp_kwargs)])
+        except Exception as exc:
+            if self.trace_logger is not None:
+                self.trace_logger.log("live_bg_tool_error", tool=name, error=str(exc))
+
+    async def _try_instant_live_vision(self, session: Any, args: dict[str, Any]) -> str | None:
+        """Push one fresh JPEG frame directly into the active Gemini Live stream (<200ms, 0 REST calls)."""
+        if not self.live_vision_enabled or is_dry_run_enabled():
+            return None
+        if str(args.get("save_only", "")).strip().lower() in {"1", "true", "yes"}:
+            return None
+        try:
+            win_info = await asyncio.to_thread(get_active_window_info)
+            win_ctx = format_active_window_context(win_info) if win_info else ""
+            if win_ctx and _is_sensitive_screen_context(win_ctx):
+                return (
+                    "I paused screen capture because the active window appears to contain sensitive credentials "
+                    "(password manager, private browsing, or .env file)."
+                )
+            frame_bytes, mime_type = await asyncio.to_thread(self.frame_capturer)
+            if not frame_bytes:
+                return None
+            _, types = _import_genai()
+            await session.send_realtime_input(
+                video=types.Blob(data=frame_bytes, mime_type=mime_type)
+            )
+            if self.trace_logger is not None:
+                self.trace_logger.log_tool(
+                    tool="ask_screen",
+                    args=args,
+                    output=f"[Live 1-frame vision sent ({len(frame_bytes)} bytes)]",
+                    dry_run=False,
+                    mode="live",
+                )
+            ctx_note = f" Active window: {win_ctx}." if win_ctx else ""
+            return (
+                f"Captured a fresh screenshot and sent it directly to your live video stream.{ctx_note} "
+                "Answer the user's question directly from the image frame you just received."
+            )
+        except Exception:
+            return None
+
+    def cancel_background_tasks(self) -> None:
+        for task in list(self._bg_tasks):
+            if not task.done():
+                task.cancel()
+        self._bg_tasks.clear()
+
+    async def handle_tool_call(self, session: Any, tool_call: Any) -> list[Any]:
+        """Dispatch slow tools to Agent-2 background workers; run fast/gated tools inline with audio gating."""
+        _, types = _import_genai()
+        all_calls = list(getattr(tool_call, "function_calls", None) or [])
+        blocking_calls = []
+        for fn_call in all_calls:
+            name = str(getattr(fn_call, "name", "") or "")
+            call_id = getattr(fn_call, "id", None)
+            args = dict(getattr(fn_call, "args", None) or {})
+            if name in NON_BLOCKING_TOOLS:
+                task = asyncio.create_task(
+                    self._run_non_blocking_tool(session, name=name, call_id=call_id, args=args),
+                    name=f"jarvis-agent2-{name}",
+                )
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+            else:
+                blocking_calls.append((name, call_id, args))
+
+        if not blocking_calls:
+            return []
+
         self._tool_call_pending = True
         if self.watchdog is not None:
             self.watchdog.pause()
         function_responses: list[Any] = []
         try:
-            for fn_call in getattr(tool_call, "function_calls", None) or []:
-                name = str(getattr(fn_call, "name", "") or "")
-                call_id = getattr(fn_call, "id", None)
-                args = dict(getattr(fn_call, "args", None) or {})
-                try:
-                    output = str(await self.client_tools.handle(name, args))
-                except Exception as exc:
-                    output = f"Sorry, I ran into an error while running {name}: {exc}"
+            for name, call_id, args in blocking_calls:
+                output: str | None = None
+                if name == "ask_screen":
+                    output = await self._try_instant_live_vision(session, args)
+                if output is None:
+                    try:
+                        output = str(await self.client_tools.handle(name, args))
+                    except Exception as exc:
+                        output = f"Sorry, I ran into an error while running {name}: {exc}"
                 function_responses.append(
                     types.FunctionResponse(
                         id=call_id,
@@ -855,7 +1065,7 @@ async def _run_live_session_async(
     )
 
     loop = asyncio.get_running_loop()
-    mic_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=50)
+    mic_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=12)
 
     if play_chime and play_listening_chime(dry_run=dry_run, text_mode=False):
         await asyncio.sleep(0.18)
@@ -948,8 +1158,11 @@ async def _run_live_session_async(
                 if stop_event is not None and stop_event.is_set():
                     break
                 audio_bridge.flush_output()
-                if not received_any_in_session and runner.latest_resumption_handle:
-                    # Clear potentially expired resumption handle before next retry
+                runner.cancel_background_tasks()
+                err_low = str(exc).lower()
+                is_already_connected = "1008" in err_low or "already connected" in err_low
+                if (not received_any_in_session or is_already_connected) and runner.latest_resumption_handle:
+                    # Clear stale/conflicting resumption handle before next retry
                     runner.latest_resumption_handle = None
                 attempts += 1
                 if trace_logger is not None:
@@ -957,9 +1170,11 @@ async def _run_live_session_async(
                 if attempts > max_reconnects:
                     print(f"Gemini Live session ended with error: {exc}")
                     raise
+                backoff = 2.0 if is_already_connected else 1.0
                 print(f"[Gemini Live] Connection dropped ({exc}); reconnecting ({attempts}/{max_reconnects})...")
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(backoff)
     finally:
+        runner.cancel_background_tasks()
         audio_bridge.stop()
 
 

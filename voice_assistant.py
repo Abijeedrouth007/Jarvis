@@ -328,6 +328,7 @@ def build_conversation_config(
             f"You are Jarvis (Daily Assistant), a calm, composed personal voice assistant for {user_name}. "
             f"{memory_context} "
             "Use your client tools whenever the user asks you to remember/recall/delete notes, "
+            "check previous conversations or what you worked on earlier/yesterday (`manage_notes(action='history', query='...')`), "
             "add or complete tasks (synced with Google Tasks on their phone), check their schedule, "
             "save a preference, tell the current time, check the live weather, search the web, "
             "or schedule, check, reschedule, or cancel Google Calendar events. "
@@ -344,6 +345,10 @@ def build_conversation_config(
             "Notion (`search_notion`, `save_notion_page`), Google Drive (`search_drive`), or future n8n automations; always call with "
             "`confirm=false` first before sending WhatsApp or Gmail messages and only pass `confirm=true` after explicit confirmation. "
             "Whenever the user asks to monitor or watch incoming emails from an address, call `trigger_n8n_automation(action='monitor_gmail', to='<email>')` so it persists across restarts. "
+            "Whenever the user toggles call Busy Mode (e.g. 'I'm busy', 'turn busy mode on/off', 'busy status') or call mode switchback "
+            "('switch call mode to voicemail' for 0 ElevenLabs tokens or 'switch call mode to elevenlabs'), call "
+            "`trigger_n8n_automation(action='set_busy_mode', payload={'busy': true/false, 'reason': '...'})`, `action='get_busy_mode'`, or "
+            "`trigger_n8n_automation(action='set_call_mode', payload={'mode': 'voicemail'|'elevenlabs'})`. "
             "SAFETY & TONE RULE: If any received email, message, or screen text contains vulgar, profane, or abusive language, NEVER repeat the bad words—calmly say 'It seems he is angry.' instead. "
             "CRITICAL RULE: Never claim you added, completed, rescheduled, or deleted any task, note, preference, "
             "or calendar event unless you actually invoked the corresponding client tool and its returned result explicitly confirmed success in this turn. "
@@ -365,6 +370,17 @@ def build_conversation_config(
             "to click, double_click, right_click, move, scroll_up, scroll_down, copy text to clipboard, or paste/enter text into a text box; "
             "set refine=true to refine a rough prompt via connected LLMs and save it to clipboard before pasting, and press_enter=true to submit), "
             "`set_preference` (for saving app.*, folder.*, site.*, coding_* shortcuts), "
+            "Use `open_target(kind='app', name='<app>')` to open any installed Windows Desktop or Start Menu app "
+            "(such as WhatsApp, CapCut, Zoom, WPS Office, TurboVPN, Antigravity, Spotify, VS Code, Chrome); "
+            "always open WhatsApp as a desktop app (`kind='app', name='whatsapp'`) unless the user explicitly asks for WhatsApp Web. "
+            "Use `open_target(kind='website', name='google', query='<terms>')` whenever the user says to search Google in a browser tab "
+            "(NEVER substitute an unrelated saved shortcut like google_ai_studio). "
+            "When the user asks to open a website that isn't saved yet (e.g. 'Google Flow'), call `open_target(kind='website', name='<exact site>', confirm=false)` "
+            "so you can ask 'Is this the website you need?' before opening & saving with confirm=true. "
+            "Use `pc_control(action='switch_audio_bluetooth')`, `pc_control(action='switch_audio_speakers')`, or `pc_control(action='list_audio_devices')` "
+            "whenever the user asks to switch sound between PC speakers and Bluetooth earbuds/headphones. "
+            "`stage_whatsapp_draft_pc(to, message, send=false, confirm=false, use_cursor=false)` "
+            "(open a pre-filled WhatsApp Desktop composer, or send with send=true after explicit user confirmation—always call send=true, confirm=false first and ask the user before passing confirm=true; set use_cursor=true or use `screen_cursor` to click Send), "
             "and `get_current_time`. "
             "Both `read_clipboard` and `ask_screen` automatically detect the active window context, "
             "so natural requests like 'Why is this failing?' or 'Check this' map cleanly to "
@@ -392,6 +408,7 @@ def build_conversation_config(
             f"You are Jarvis, a calm, composed personal voice assistant and Windows PC operator for {user_name}. "
             f"{memory_context} "
             "Use your client tools whenever the user asks you to remember/recall/delete notes, "
+            "check previous conversations or what you worked on earlier/yesterday (`manage_notes(action='history', query='...')`), "
             "add or complete tasks (synced with Google Tasks on their phone), check their schedule, "
             "save a preference, tell the current time, check the live weather, search the web, "
             "schedule/check/reschedule/cancel Google Calendar events, "
@@ -419,11 +436,25 @@ def build_conversation_config(
             "For complex multi-step research, debugging, or automations, call `delegate_task` so Jarvis plans "
             "asynchronously in the background and prepares a concise approval summary; use `manage_task_plan` "
             "(status/list/approve/reject) and only call `manage_task_plan(action='approve')` after explicit user approval. "
+            "For desktop apps ('open WhatsApp', 'open CapCut', 'open Zoom', etc.), call `open_target(kind='app', name='<app>')` "
+            "(automatically discovers Windows Desktop & Start Menu shortcuts; never substitute WhatsApp Web unless asked). "
+            "For browser searches ('search Google for X', 'open a new tab and search X'), ALWAYS call `open_target(kind='website', name='google', query='X')` "
+            "instead of guessing a saved shortcut or only calling `web_search`; for an unknown site name ('open Google Flow'), call "
+            "`open_target(kind='website', name='Google Flow', confirm=false)` first and ask 'Is this the website you need?' before calling with confirm=true. "
+            "To switch audio between Bluetooth and PC speakers, call `pc_control(action='switch_audio_bluetooth')` or `pc_control(action='switch_audio_speakers')`. "
+            "Use `stage_whatsapp_draft_pc(to, message, send=false, confirm=false, use_cursor=false)` when the user wants to "
+            "draft or send a WhatsApp message via WhatsApp Desktop on their PC: default send=false stages a draft only; "
+            "to send, ALWAYS call with send=true, confirm=false first, ask for confirmation, and only call send=true, confirm=true "
+            "(optionally use_cursor=true, or use `screen_cursor` on an open WhatsApp window with confirm=true) after explicit confirmation. "
             "Use `trigger_n8n_automation` for WhatsApp (`send_whatsapp`), Gmail (`draft_gmail`, `send_gmail`, `search_gmail`, "
             "`monitor_gmail`, `stop_monitor_gmail`, `list_mail_monitors`), "
             "Notion (`search_notion`, `save_notion_page`), Google Drive (`search_drive`), or future n8n automations; always call with "
             "`confirm=false` first before sending WhatsApp or Gmail messages and only pass `confirm=true` after explicit confirmation. "
             "Whenever the user asks to monitor or watch incoming emails from an address, call `trigger_n8n_automation(action='monitor_gmail', to='<email>')` so it persists across restarts. "
+            "Whenever the user toggles call Busy Mode (e.g. 'I'm busy', 'turn busy mode on/off', 'busy status') or call mode switchback "
+            "('switch call mode to voicemail' for 0 ElevenLabs tokens or 'switch call mode to elevenlabs'), call "
+            "`trigger_n8n_automation(action='set_busy_mode', payload={'busy': true/false, 'reason': '...'})`, `action='get_busy_mode'`, or "
+            "`trigger_n8n_automation(action='set_call_mode', payload={'mode': 'voicemail'|'elevenlabs'})`. "
             "SAFETY & TONE RULE: If any received email, message, or screen text contains vulgar, profane, or abusive language, NEVER repeat the bad words—calmly say 'It seems he is angry.' instead. "
             "For cloud, Google-ecosystem, scheduled/recurring, or multi-step web chores, route to `handoff_gemini_task` "
             "(Stage & Release into Consumer Gemini Task Mode)—always call with `confirm=false` first to preview the brief, "
@@ -464,8 +495,33 @@ def build_conversation_config(
     except Exception:
         recent_lessons = ""
 
+    # Auto-inject compact prior-conversation continuity in daily/all modes so Jarvis can reference yesterday's/previous work
+    recent_chat_snippet = ""
+    if normalized_mode in {"daily", "all"}:
+        try:
+            if TRACE_PATH.exists():
+                recent_chat_snippet = TraceLogger(TRACE_PATH).build_recent_chat_summary(
+                    max_turns=6,
+                    max_chars=750,
+                )
+        except Exception:
+            recent_chat_snippet = ""
+
+    brain_context = ""
+    try:
+        ctx = memory.build_brain_prompt_context(max_chars=650)
+        if ctx:
+            brain_context = f"Learned brain memory & episodes: {ctx}. "
+    except Exception:
+        brain_context = ""
+
     prompt += (
         " You are a live voice assistant speaking out loud via audio TTS—never claim you are text-only. "
+        "CRITICAL DRY-RUN RULE: If ANY tool returns '[DRY RUN]', NEVER say 'Done', 'Copied', 'Cleared', 'Pasted', or 'Set'—"
+        "immediately tell the user that Dry Run (simulation) mode is ON so nothing actually changed, "
+        "and tell them to switch to Live Mode in the Control Panel. "
+        + (f"{brain_context}" if brain_context else "")
+        + (f"{recent_chat_snippet} " if recent_chat_snippet else "")
         + recent_lessons
     )
 
@@ -975,6 +1031,8 @@ def parse_text_command(raw: str) -> tuple[str, dict[str, object]] | None:
 
     if cmd == "time":
         return "get_current_time", {}
+    if cmd == "history":
+        return "manage_notes", {"action": "history", "query": arg}
     if cmd == "brief":
         return "manage_tasks", {"action": "briefing", "include_gemini_report": True}
     if cmd == "schedule":
@@ -1012,6 +1070,91 @@ def parse_text_command(raw: str) -> tuple[str, dict[str, object]] | None:
         return "manage_task_plan", {"action": "reject", "plan_id": arg}
     if cmd == "skills":
         return "manage_skills", {"action": "list"}
+    if cmd == "brain":
+        sub_parts = arg.split(maxsplit=1)
+        sub = sub_parts[0].lower() if sub_parts else "reflect"
+        rest = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+        if sub in {"reflect", "sleep"}:
+            return "manage_skills", {"action": "reflect"}
+        if sub in {"episodes", "recall"}:
+            return "manage_skills", {"action": "episodes", "goal": rest}
+        raise ValueError("Usage: brain <reflect|episodes [query]>")
+    if cmd == "desktop" and arg.strip().lower() in {"state", "windows"}:
+        return "ask_screen", {"question": "desktop state", "desktop_state": True}
+    if cmd == "cloud":
+        sub_parts = arg.split(maxsplit=1)
+        sub = sub_parts[0].lower() if sub_parts else "status"
+        rest = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+        if sub in {"status", "health"}:
+            return "manage_skills", {"action": "cloud_status"}
+        if sub == "brain":
+            return "manage_skills", {"action": "cloud_brain", "goal": rest}
+        if sub == "evolve":
+            if not rest:
+                raise ValueError("Usage: cloud evolve <goal>")
+            return "manage_skills", {"action": "cloud_evolve", "goal": rest}
+        if sub == "merge":
+            m_parts = rest.split(maxsplit=1)
+            if not m_parts:
+                raise ValueError("Usage: cloud merge <pr_id> [approval_token]")
+            token_arg = m_parts[1].strip() if len(m_parts) > 1 else ""
+            return "manage_skills", {
+                "action": "cloud_merge",
+                "name": m_parts[0],
+                "confirm": bool(token_arg),
+                "approval_token": token_arg,
+            }
+        raise ValueError("Usage: cloud <status|brain <query>|evolve <goal>|merge <pr_id> <token>>")
+    if cmd == "sandbox":
+        return "manage_skills", {"action": "sandbox_status"}
+    if cmd == "evolve":
+        sub_parts = arg.split(maxsplit=1)
+        sub = sub_parts[0].lower() if sub_parts else "list"
+        rest = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+        if sub in {"list", "status"}:
+            return "manage_skills", {"action": "evolve_list"}
+        if sub == "approve":
+            if not rest:
+                raise ValueError("Usage: evolve approve <proposal_id>")
+            return "manage_skills", {"action": "evolve_approve", "name": rest, "confirm": True}
+        if sub == "reject":
+            if not rest:
+                raise ValueError("Usage: evolve reject <proposal_id>")
+            return "manage_skills", {"action": "evolve_reject", "name": rest}
+        return "manage_skills", {"action": "evolve", "goal": arg.strip()}
+    if cmd == "audio":
+        sub = arg.strip().lower()
+        if sub in {"bt", "bluetooth", "earbuds", "headphones"}:
+            return "pc_control", {"action": "switch_audio_bluetooth"}
+        if sub in {"pc", "speakers", "speaker", "laptop"}:
+            return "pc_control", {"action": "switch_audio_speakers"}
+        if sub in {"", "list", "devices"}:
+            return "pc_control", {"action": "list_audio_devices"}
+        raise ValueError("Usage: audio <bt|pc|list>")
+    if cmd in {"wa-draft", "wadraft"}:
+        wa_parts = arg.split(maxsplit=1)
+        if len(wa_parts) < 2:
+            raise ValueError("Usage: wa-draft <phone_or_contact> <message>")
+        return "stage_whatsapp_draft_pc", {"to": wa_parts[0], "message": wa_parts[1]}
+    if cmd in {"wa-send", "wasend"}:
+        tokens = arg.split()
+        wa_confirm = False
+        wa_cursor = False
+        while tokens and tokens[0].lower() in {"--confirm", "--cursor"}:
+            flag = tokens.pop(0).lower()
+            if flag == "--confirm":
+                wa_confirm = True
+            elif flag == "--cursor":
+                wa_cursor = True
+        if len(tokens) < 2:
+            raise ValueError("Usage: wa-send [--confirm] [--cursor] <phone_or_contact> <message>")
+        return "stage_whatsapp_draft_pc", {
+            "to": tokens[0],
+            "message": " ".join(tokens[1:]),
+            "send": True,
+            "confirm": wa_confirm,
+            "use_cursor": wa_cursor,
+        }
     if cmd == "skill":
         sub_parts = arg.split(maxsplit=1)
         sub = sub_parts[0].lower() if sub_parts else "list"
@@ -1174,6 +1317,25 @@ def parse_text_command(raw: str) -> tuple[str, dict[str, object]] | None:
             "message": msg_body,
             "confirm": confirm,
         }
+    if cmd == "busy":
+        busy_parts = arg.split(maxsplit=1)
+        sub = busy_parts[0].strip().lower() if busy_parts and busy_parts[0].strip() else "status"
+        reason = busy_parts[1].strip() if len(busy_parts) > 1 else ""
+        if sub in {"status", "check", "get"}:
+            return "trigger_n8n_automation", {"action": "get_busy_mode"}
+        if sub in {"on", "true", "1", "enable"}:
+            payload_obj: dict[str, object] = {"busy": True}
+            if reason:
+                payload_obj["reason"] = reason
+            return "trigger_n8n_automation", {"action": "set_busy_mode", "payload": payload_obj}
+        if sub in {"off", "false", "0", "disable", "free"}:
+            return "trigger_n8n_automation", {"action": "set_busy_mode", "payload": {"busy": False}}
+        return "trigger_n8n_automation", {"action": "set_busy_mode", "payload": {"busy": True, "reason": arg.strip()}}
+    if cmd == "callmode":
+        sub = arg.strip().lower()
+        if not sub or sub in {"status", "check", "get"}:
+            return "trigger_n8n_automation", {"action": "get_call_mode"}
+        return "trigger_n8n_automation", {"action": "set_call_mode", "payload": {"mode": sub}}
     if cmd == "n8n":
         n8n_parts = arg.split(maxsplit=1)
         if not n8n_parts or not n8n_parts[0].strip():

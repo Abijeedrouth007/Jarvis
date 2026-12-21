@@ -53,6 +53,10 @@ from jarvis.pc.vision_tools import (
     debug_clipboard as vision_debug_clipboard,
     read_clipboard as vision_read_clipboard,
 )
+from jarvis.pc.whatsapp_desktop import (
+    hash_whatsapp_target as wa_hash_target,
+    stage_whatsapp_draft_pc as run_stage_whatsapp_draft_pc,
+)
 
 VALID_MODES = frozenset({"daily", "pc", "all"})
 PC_PREF_PREFIXES = ("app.", "folder.", "site.", "coding_")
@@ -208,6 +212,19 @@ def create_client_tools(
                     print(f"[Tool error] {name}: {exc}")
                 if (
                     succeeded
+                    and effective_dry_run
+                    and isinstance(result, str)
+                    and result.lstrip().upper().startswith("[DRY RUN]")
+                    and "ACTION NOT EXECUTED" not in result
+                ):
+                    result = (
+                        f"{result} (ACTION NOT EXECUTED: Dry Run simulation mode is ON. "
+                        "Tell the user clearly that Dry Run is ON so nothing actually changed, "
+                        "and tell them to switch to Live Mode in the Control Panel. "
+                        "NEVER say Done, Copied, Cleared, or Pasted.)"
+                    )
+                if (
+                    succeeded
                     and not text_mode
                     and _should_play_action_chime(
                         name=name,
@@ -219,10 +236,24 @@ def create_client_tools(
                 ):
                     play_action_chime(dry_run=effective_dry_run, text_mode=text_mode)
                 if trace_logger is not None:
+                    log_args = params
+                    log_output = result
+                    if name == "stage_whatsapp_draft_pc":
+                        raw_to = str(params.get("to") or params.get("phone") or "")
+                        raw_msg = str(params.get("message") or "")
+                        log_args = {
+                            "target_hash": wa_hash_target(raw_to) if raw_to else "",
+                            "message_len": len(raw_msg.strip()),
+                            "send": _safe_bool(params.get("send"), default=False),
+                            "confirm": _safe_bool(params.get("confirm"), default=False),
+                            "use_cursor": _safe_bool(params.get("use_cursor"), default=False),
+                        }
+                        if "whatsapp://send?" in log_output:
+                            log_output = log_output.split("whatsapp://send?", 1)[0].rstrip(": ") + " [uri redacted]"
                     trace_logger.log_tool(
                         tool=name,
-                        args=params,
-                        output=result,
+                        args=log_args,
+                        output=log_output,
                         dry_run=effective_dry_run,
                         mode=normalized_mode,
                     )
@@ -481,7 +512,15 @@ def create_client_tools(
     def ask_screen(parameters: dict[str, Any]) -> str:
         question = str(parameters.get("question") or "").strip() or "What is on my screen?"
         save_only = _safe_bool(parameters.get("save_only"), default=False)
+        desktop_state_req = _safe_bool(parameters.get("desktop_state"), default=False)
         print(f"[Tool] ask_screen(question={question!r}, save_only={save_only}, dry_run={effective_dry_run})")
+        q_low = question.lower()
+        if desktop_state_req or any(
+            k in q_low for k in ("desktop state", "list windows", "open windows", "uia controls")
+        ):
+            from jarvis.pc.desktop_state import capture_desktop_state
+
+            return capture_desktop_state().format_summary()
         result = (
             vision_ask_screen(question=question, dry_run=effective_dry_run, save_only=True)
             if save_only
@@ -528,6 +567,29 @@ def create_client_tools(
             kwargs["x"] = coord_x
             kwargs["y"] = coord_y
         return run_screen_cursor(**kwargs)
+
+    def stage_whatsapp_draft_pc(parameters: dict[str, Any]) -> str:
+        to = str(parameters.get("to") or parameters.get("phone") or "").strip()
+        message = str(parameters.get("message") or "").strip()
+        send = _safe_bool(parameters.get("send"), default=False)
+        confirm = _safe_bool(parameters.get("confirm"), default=False)
+        use_cursor = _safe_bool(parameters.get("use_cursor"), default=False)
+        target_hash = wa_hash_target(to) if to else ""
+        print(
+            f"[Tool] stage_whatsapp_draft_pc(target_hash={target_hash!r}, "
+            f"message_len={len(message)}, send={send}, confirm={confirm}, "
+            f"use_cursor={use_cursor}, dry_run={effective_dry_run})"
+        )
+        return run_stage_whatsapp_draft_pc(
+            to=to,
+            message=message,
+            send=send,
+            confirm=confirm,
+            use_cursor=use_cursor,
+            memory=memory,
+            dry_run=effective_dry_run,
+            trace_logger=trace_logger,
+        )
 
     def handoff_gemini_task(parameters: dict[str, Any]) -> str:
         action = str(parameters.get("action", "handoff") or "handoff").strip().lower()
@@ -675,6 +737,93 @@ def create_client_tools(
             if not watchers:
                 return "No email addresses are currently being monitored."
             return "Persistently monitoring incoming emails from: " + ", ".join(watchers) + "."
+        if act_lower in {
+            "set_busy_mode",
+            "busy_mode",
+            "busy_on",
+            "busy_off",
+            "get_busy_mode",
+            "busy_status",
+            "set_call_mode",
+            "get_call_mode",
+            "call_mode",
+        }:
+            from jarvis.core.busy_mode import format_busy_status, get_busy_mode, set_busy_mode, set_call_mode
+
+            if act_lower in {"get_busy_mode", "busy_status", "get_call_mode"}:
+                return format_busy_status(get_busy_mode(memory))
+
+            extra_busy: dict[str, Any] = {}
+            if isinstance(payload, dict):
+                extra_busy = dict(payload)
+            elif isinstance(payload, str) and payload.strip():
+                try:
+                    loaded = json.loads(payload)
+                    if isinstance(loaded, dict):
+                        extra_busy = loaded
+                except json.JSONDecodeError:
+                    pass
+
+            if act_lower in {"set_call_mode", "call_mode"}:
+                raw_mode = str(
+                    extra_busy.get("mode")
+                    or extra_busy.get("call_mode")
+                    or parameters.get("mode")
+                    or message
+                    or query
+                    or to
+                    or ""
+                ).strip()
+                if not raw_mode:
+                    return format_busy_status(get_busy_mode(memory))
+                _state, msg = set_call_mode(
+                    memory,
+                    mode=raw_mode,
+                    sync_n8n=True,
+                    dry_run=effective_dry_run,
+                )
+                return msg
+
+            if act_lower == "busy_on":
+                busy_flag = True
+            elif act_lower == "busy_off":
+                busy_flag = False
+            else:
+                raw_busy = (
+                    extra_busy.get("busy")
+                    if "busy" in extra_busy
+                    else parameters.get("busy")
+                )
+                if raw_busy is None:
+                    hint = (message or query or to).strip().lower()
+                    if hint in {"off", "false", "0", "free", "available", "disable", "disabled"}:
+                        busy_flag = False
+                    elif hint in {"on", "true", "1", "busy", "enable", "enabled"}:
+                        busy_flag = True
+                    else:
+                        busy_flag = True
+                else:
+                    busy_flag = _safe_bool(raw_busy, default=True)
+
+            busy_reason = str(
+                extra_busy.get("reason")
+                or parameters.get("reason")
+                or (message if message.lower() not in {"on", "off", "true", "false"} else "")
+                or (subject if subject.lower() not in {"on", "off", "true", "false"} else "")
+                or ""
+            ).strip()
+            ring_secs = _safe_int(extra_busy.get("ring_seconds", parameters.get("ring_seconds")), None)
+            call_mode_opt = extra_busy.get("call_mode") or parameters.get("call_mode")
+            _state, msg = set_busy_mode(
+                memory,
+                busy=busy_flag,
+                reason=busy_reason,
+                ring_seconds=ring_secs,
+                call_mode=str(call_mode_opt).strip() if call_mode_opt else None,
+                sync_n8n=True,
+                dry_run=effective_dry_run,
+            )
+            return msg
         return run_n8n_automation(
             action=action,
             to=to,
@@ -695,7 +844,28 @@ def create_client_tools(
             return get_notes(parameters)
         if action in {"delete", "remove"}:
             return delete_note(parameters)
-        return f"Unknown manage_notes action '{action}'. Use 'save', 'get', or 'delete'."
+        if action in {"history", "chat_history", "recent_chat", "prev_convo", "conversations"}:
+            query = str(parameters.get("query", "") or parameters.get("content", "") or "").strip()
+            limit = max(1, min(12, _safe_int(parameters.get("limit"), 6) or 6))
+            print(f"[Tool] manage_notes(action='history', query={query!r}, limit={limit})")
+            active_trace = trace_logger
+            if active_trace is None:
+                fallback_trace_path = Path(memory.path).parent.parent / "logs" / "trace.jsonl"
+                if fallback_trace_path.exists():
+                    active_trace = TraceLogger(fallback_trace_path)
+            if active_trace is None:
+                return "No previous conversation history is available yet."
+            turns = active_trace.search_recent_chat(query=query, limit=limit)
+            if not turns:
+                if query:
+                    return f"No previous conversation turns matched '{query}'."
+                return "No previous conversation history found yet."
+            formatted = "; ".join(
+                f"[{t['day_label']}] {'You' if t['speaker'] == 'user' else 'Jarvis'}: {t['text'][:140]}"
+                for t in turns
+            )
+            return f"Recent conversation history: {formatted}."
+        return f"Unknown manage_notes action '{action}'. Use 'save', 'get', 'delete', or 'history'."
 
     def manage_tasks(parameters: dict[str, Any]) -> str:
         action = str(parameters.get("action", "list") or "list").strip().lower()
@@ -924,9 +1094,153 @@ def create_client_tools(
             except ValueError as exc:
                 return str(exc)
 
+        if action in {"reflect", "brain_reflect", "sleep_reflect"}:
+            from jarvis.core.reflection import reflect_on_traces
+
+            trace_path = trace_logger.path if trace_logger is not None else Path("logs") / "trace.jsonl"
+            rep = reflect_on_traces(memory, trace_path)
+            return rep.summary
+
+        if action in {"episodes", "brain_episodes", "recall_episodes"}:
+            query_txt = goal or name
+            eps = memory.search_episodes(query_txt, limit=5)
+            if not eps:
+                return "No learned episodes recorded yet. Run manage_skills(action='reflect') to mine recent traces."
+            return "Learned episodes: " + " | ".join(
+                f"#{e['id']} [{e['outcome']}, x{e['use_count']}] {e['goal']}"
+                + (f" — {e['lesson']}" if e.get("lesson") else "")
+                for e in eps
+            )
+
+        if action in {"sandbox_status", "sandbox"}:
+            from jarvis.core.sandbox_pc import IsolatedSidecarBridge
+
+            st = IsolatedSidecarBridge.status_summary()
+            return (
+                f"Sandbox drivers: local_isolated={st['local_isolated']}, "
+                f"windows_sandbox={st['windows_sandbox']}, docker={st['docker']}, "
+                f"aider_sidecar={st['aider_sidecar']}."
+            )
+
+        if action in {"evolve", "evolve_propose", "evolve_list", "evolve_approve", "evolve_reject"}:
+            if normalized_mode == "daily":
+                return (
+                    "Blocked: Code evolution (Git worktrees) is disabled in daily mode (Pattern A). "
+                    "Switch to --mode pc or --mode all."
+                )
+            from jarvis.core.code_evolver import (
+                approve_and_merge_proposal,
+                propose_code_evolution,
+                reject_proposal,
+            )
+
+            repo_root = Path(__file__).resolve().parent.parent.parent
+            if action == "evolve_list":
+                props = memory.list_code_proposals(limit=8)
+                if not props:
+                    return "No code evolution proposals yet."
+                return "Code proposals: " + " | ".join(
+                    f"#{p['id']} [{p['status']}] {p['branch_name']} (evals={'PASS' if p['evals_passed'] else 'FAIL'}): {p['goal'][:60]}"
+                    for p in props
+                )
+            if action in {"evolve", "evolve_propose"}:
+                eff_goal = goal or name
+                if not eff_goal:
+                    return "Please provide a goal describing what code change or algorithm to draft."
+                if effective_dry_run:
+                    return (
+                        f"[DRY RUN] Would create an isolated Git worktree (jarvis-auto/*) and verify "
+                        f"code evolution proposal for: {eff_goal}"
+                    )
+                prop = propose_code_evolution(eff_goal, repo_root=repo_root, memory=memory)
+                return (
+                    f"Code proposal #{prop['id']} [{prop['status']}] on branch '{prop['branch_name']}' "
+                    f"(evals_passed={prop['evals_passed']}). "
+                    + (f"Error: {prop['error']}" if prop.get("error") else f"Summary: {prop['diff_summary'][:240]}")
+                )
+            if action == "evolve_approve":
+                pid = name or goal
+                if not pid:
+                    return "Please provide the numeric proposal ID to approve."
+                if effective_dry_run:
+                    return f"[DRY RUN] Would merge verified code proposal #{pid} into the current branch."
+                _, msg = approve_and_merge_proposal(pid, repo_root=repo_root, memory=memory, confirm=confirm)
+                return msg
+            if action == "evolve_reject":
+                pid = name or goal
+                if not pid:
+                    return "Please provide the numeric proposal ID to reject."
+                _, msg = reject_proposal(pid, repo_root=repo_root, memory=memory)
+                return msg
+
+        if action in {"cloud_status", "cloud_brain", "cloud_evolve", "cloud_merge"}:
+            from jarvis.integrations.cloud_bridge import CloudBridgeClient
+
+            bridge = CloudBridgeClient()
+            if action == "cloud_status":
+                st = bridge.cloud_health()
+                if st.get("status") == "disabled":
+                    return "Cloud sandbox is disabled (JARVIS_CLOUD_URL not configured); running 100% locally."
+                if not st.get("ok"):
+                    return f"Cloud sandbox unavailable ({st.get('status', 'error')}): {st.get('error', '')}"
+                return f"Cloud sandbox online (repo={st.get('allowed_repo')}, services={st.get('services')})."
+
+            if action == "cloud_brain":
+                q = goal or name
+                res = bridge.cloud_brain_query(q)
+                if not res.get("ok"):
+                    return f"Cloud brain ({res.get('status', 'error')}): {res.get('error', 'unavailable')} (local memory.db remains active)."
+                return f"Cloud brain (read-only advisory): {res.get('results', [])}"
+
+            if normalized_mode == "daily":
+                return (
+                    "Blocked: Cloud code evolution & PR merges are disabled in daily mode (Pattern A). "
+                    "Switch to --mode pc or --mode all."
+                )
+
+            if action == "cloud_evolve":
+                eff_goal = goal or name
+                if not eff_goal:
+                    return "Please provide a goal for the cloud coding proposal."
+                if effective_dry_run:
+                    return f"[DRY RUN] Would queue cloud PR proposal on jarvis-cloud/* for: {eff_goal}"
+                res = bridge.cloud_coder_propose(eff_goal)
+                if not res.get("ok"):
+                    return f"Cloud coder ({res.get('status', 'error')}): {res.get('error', 'unavailable')}"
+                # Record as read/audit-only cloud proposal (never mutates local memory_blocks/episodes)
+                prop = memory.create_code_proposal(
+                    slug=f"cloud_{str(res.get('branch') or 'task').split('/')[-1]}",
+                    branch_name=str(res.get("branch") or "jarvis-cloud/task"),
+                    worktree_path="cloud:github_pr",
+                    goal=eff_goal,
+                    status="cloud_audit",
+                    evals_passed=False,
+                )
+                return (
+                    f"Queued cloud PR proposal #{prop['id']} on branch '{prop['branch_name']}' "
+                    f"(origin=cloud, status=cloud_audit). Promote & confirm with approval_token before merge."
+                )
+
+            if action == "cloud_merge":
+                pr_id = name or goal
+                tok = str(parsed_args.get("approval_token") or parameters.get("approval_token") or "").strip()
+                if not confirm or len(tok) < 16:
+                    return (
+                        f"CONFIRMATION REQUIRED: Merging cloud PR #{pr_id} requires explicit confirm=True "
+                        "and a valid single-use approval_token tied to your local approval record."
+                    )
+                if effective_dry_run:
+                    return f"[DRY RUN] Would authorize cloud PR #{pr_id} merge with single-use approval token."
+                res = bridge.cloud_coder_merge(pr_id, confirm=True, approval_token=tok)
+                if not res.get("ok"):
+                    return f"Cloud merge blocked ({res.get('status', 'error')}): {res.get('error', 'failed')}"
+                return f"Authorized cloud merge for PR #{pr_id} on {res.get('repo')}."
+
         return (
             f"Unknown manage_skills action '{action}'. "
-            "Use 'diagnose', 'list', 'propose', 'inspect', 'approve', 'reject', 'run', 'rollback', or 'delete'."
+            "Use 'diagnose', 'list', 'propose', 'inspect', 'approve', 'reject', 'run', 'rollback', 'delete', "
+            "'reflect', 'episodes', 'sandbox_status', 'evolve', 'evolve_list', 'evolve_approve', 'evolve_reject', "
+            "'cloud_status', 'cloud_brain', 'cloud_evolve', or 'cloud_merge'."
         )
 
     # Consolidated 17-tool surface (11 daily, 11 pc, 17 all)
@@ -947,6 +1261,7 @@ def create_client_tools(
     _register("ask_screen", ask_screen, domain="pc")
     _register("screen_cursor", screen_cursor, domain="pc")
     _register("handoff_gemini_task", handoff_gemini_task, domain="pc")
+    _register("stage_whatsapp_draft_pc", stage_whatsapp_draft_pc, domain="pc")
 
     # Backwards-compatible legacy alias dispatcher (preserves mode isolation, --text, fast_path, and ElevenLabs)
     _legacy_aliases: dict[str, tuple[str, dict[str, Any]]] = {

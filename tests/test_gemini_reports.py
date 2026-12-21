@@ -255,11 +255,13 @@ class TestGeminiReportsAndUnifiedBriefing(unittest.TestCase):
         self.assertIn("Google Tasks: Fast task", timed_out)
         self.assertIn("Prepare sprint demo", timed_out)
 
-        # Tool wiring in --mode daily and --mode all (0 new tools: still 17 total)
+        # Tool wiring in --mode daily and --mode all (dynamic set check against evals registry)
+        from evals import DAILY_ONLY_TOOLS, PC_ONLY_TOOLS, SHARED_TOOLS
+
         daily_tools = create_client_tools(self.memory, trace_logger=self.trace, dry_run=True, mode="daily")
         all_tools = create_client_tools(self.memory, trace_logger=self.trace, dry_run=True, mode="all")
         try:
-            self.assertEqual(len(all_tools.tools), 17)
+            self.assertEqual(set(all_tools.tools.keys()), DAILY_ONLY_TOOLS | PC_ONLY_TOOLS | SHARED_TOOLS)
             self.assertNotIn("handoff_gemini_task", daily_tools.tools)
             with (
                 patch.object(tools_mod, "list_calendar_events", return_value="11:00 AM Sync"),

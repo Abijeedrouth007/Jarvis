@@ -137,7 +137,9 @@ class TestN8nBridge(unittest.TestCase):
         self.assertEqual(kwargs["json"]["title"], "Sprint Ideas")
 
     def test_gemini_live_and_text_cli_shortcuts(self) -> None:
-        self.assertIn("trigger_n8n_automation", BLOCKING_TOOLS)
+        from jarvis.channels.gemini_live import NON_BLOCKING_TOOLS
+
+        self.assertIn("trigger_n8n_automation", NON_BLOCKING_TOOLS)
         self.assertIn("trigger_n8n_automation", TOOL_SCHEMA_SPECS)
 
         tool, params = parse_text_command("whatsapp +919876543210 On my way confirm")
@@ -258,6 +260,92 @@ class TestN8nBridge(unittest.TestCase):
             )
         self.assertIn("HTTP 502", res)
         self.assertNotIn("<!DOCTYPE html>", res)
+
+    def test_whatsapp_bare_10_digit_number_gets_default_country_code(self) -> None:
+        res = trigger_n8n_automation(
+            action="send_whatsapp",
+            to="9346073823",
+            message="Hi, this is Jarvis",
+            confirm=False,
+        )
+        self.assertIn("Confirmation required", res)
+        self.assertIn("+919346073823", res)
+
+    def test_whatsapp_leading_zero_11_digit_number_gets_default_country_code(self) -> None:
+        res = trigger_n8n_automation(
+            action="send_whatsapp",
+            to="09346073823",
+            message="Hi, this is Jarvis",
+            confirm=False,
+        )
+        self.assertIn("Confirmation required", res)
+        self.assertIn("+919346073823", res)
+
+    def test_whatsapp_malformed_plus91_typo_is_rejected_before_n8n(self) -> None:
+        res = trigger_n8n_automation(
+            action="send_whatsapp",
+            to="+9193460773823",
+            message="Hi, this is Jarvis",
+            confirm=True,
+            dry_run=False,
+        )
+        self.assertIn("not a valid WhatsApp phone number", res)
+
+    def test_direct_whatsapp_meta_and_twilio_bypass_n8n_cloud(self) -> None:
+        import os
+        from unittest.mock import MagicMock, patch
+
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = {"messages": [{"id": "wamid.123"}]}
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "WHATSAPP_ACCESS_TOKEN": "EAAG_fake_token",
+                    "N8N_WHATSAPP_PHONE_NUMBER_ID": "1234567890",
+                    "N8N_WEBHOOK_URL": "",
+                },
+                clear=False,
+            ),
+            patch("jarvis.integrations.direct_automations.requests.post", return_value=fake_resp) as m_post,
+        ):
+            out = trigger_n8n_automation(
+                action="send_whatsapp",
+                to="6281188133",
+                message="Hi I am Jarvis",
+                confirm=True,
+                dry_run=False,
+            )
+        self.assertIn("directly via Meta Cloud API", out)
+        self.assertIn("+916281188133", out)
+        self.assertIn("graph.facebook.com/v21.0/1234567890/messages", m_post.call_args[0][0])
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "WHATSAPP_ACCESS_TOKEN": "",
+                    "META_WHATSAPP_ACCESS_TOKEN": "",
+                    "TWILIO_ACCOUNT_SID": "AC123",
+                    "TWILIO_AUTH_TOKEN": "tok123",
+                    "TWILIO_WHATSAPP_FROM": "+14155238886",
+                    "N8N_WEBHOOK_URL": "",
+                },
+                clear=False,
+            ),
+            patch("jarvis.integrations.direct_automations.requests.post", return_value=fake_resp) as m_tw,
+        ):
+            out_tw = trigger_n8n_automation(
+                action="send_whatsapp",
+                to="6281188133",
+                message="Hi via Twilio",
+                confirm=True,
+                dry_run=False,
+            )
+        self.assertIn("directly via Twilio", out_tw)
+        self.assertIn("api.twilio.com/2010-04-01/Accounts/AC123/Messages.json", m_tw.call_args[0][0])
 
 
 if __name__ == "__main__":

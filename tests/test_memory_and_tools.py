@@ -142,6 +142,58 @@ class TestClientTools(unittest.TestCase):
 
         asyncio.run(run_all())
 
+    def test_manage_notes_history_and_startup_continuity(self) -> None:
+        from datetime import datetime
+        import json
+        from pathlib import Path
+        from jarvis.core.trace import TraceLogger
+        import voice_assistant
+
+        trace_path = Path(self.tmp_dir.name) / "trace.jsonl"
+        entries = [
+            {"timestamp": "2026-12-16T18:10:00", "event": "transcript", "speaker": "agent", "text": "Standing by."},
+            {"timestamp": "2026-12-16T18:15:00", "event": "transcript", "speaker": "user", "text": "Let's draft my deep learning study plan for Friday."},
+            {"timestamp": "2026-12-16T18:15:05", "event": "transcript", "speaker": "agent", "text": "Ready. Starting Unit 1 and Unit 2 revision notes."},
+            {"timestamp": "2026-12-17T10:00:00", "event": "transcript", "speaker": "user", "text": "Remind me to finish the n8n WhatsApp fix."},
+        ]
+        trace_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+        trace_logger = TraceLogger(trace_path)
+        tools = voice_assistant.create_client_tools(
+            self.memory,
+            trace_logger=trace_logger,
+            dry_run=True,
+            mode="all",
+            text_mode=True,
+        )
+
+        # 1. Filler excluded, yesterday/today formatted cleanly
+        summary = trace_logger.build_recent_chat_summary(now=datetime(2026, 12, 17, 11, 45, 0))
+        self.assertIn("yesterday 18:15", summary)
+        self.assertIn("deep learning study plan", summary)
+        self.assertNotIn("Standing by.", summary)
+
+        # 2. On-demand manage_notes(action='history', query='study plan')
+        res = asyncio.run(tools.handle("manage_notes", {"action": "history", "query": "study plan"}))
+        self.assertIn("deep learning study plan", res)
+        self.assertIn("Unit 1 and Unit 2 revision notes", res)
+
+        # 3. Startup continuity injected in daily/all modes, omitted in pc mode
+        with patch.object(voice_assistant, "TRACE_PATH", trace_path):
+            daily_cfg = voice_assistant.build_conversation_config(self.memory, mode="daily")
+            pc_cfg = voice_assistant.build_conversation_config(self.memory, mode="pc")
+        daily_prompt = daily_cfg.conversation_config_override["agent"]["prompt"]["prompt"]
+        pc_prompt = pc_cfg.conversation_config_override["agent"]["prompt"]["prompt"]
+        self.assertIn("Recent conversation history", daily_prompt)
+        self.assertIn("deep learning study plan", daily_prompt)
+        self.assertNotIn("Recent conversation history", pc_prompt)
+
+        # 4. Text shortcut
+        self.assertEqual(
+            voice_assistant.parse_text_command("history study plan"),
+            ("manage_notes", {"action": "history", "query": "study plan"}),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

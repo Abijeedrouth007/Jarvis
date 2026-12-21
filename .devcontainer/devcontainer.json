@@ -1,0 +1,25 @@
+{
+  "name": "Jarvis Cloud Sandbox (Lean Gateway + Coder)",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {
+      "version": "latest",
+      "moby": false
+    }
+  },
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": {
+      "label": "Jarvis Cloud Gateway (HTTPS)",
+      "onAutoForward": "notify"
+    }
+  },
+  "postCreateCommand": "python3 --version && docker --version",
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  }
+}

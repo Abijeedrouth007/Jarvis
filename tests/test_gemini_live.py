@@ -389,6 +389,63 @@ class TestGeminiLiveRuntimeBehavior(unittest.TestCase):
 
         self.assertEqual(turns_delivered, 2)
 
+    def test_agent2_non_blocking_tool_dispatch_and_instant_live_vision(self) -> None:
+        from jarvis.channels import gemini_live as gl
+
+        sent_responses: list[Any] = []
+        sent_videos: list[Any] = []
+
+        class FakeSession:
+            async def send_tool_response(self, *, function_responses):
+                sent_responses.extend(function_responses)
+
+            async def send_realtime_input(self, **kwargs):
+                if "video" in kwargs:
+                    sent_videos.append(kwargs["video"])
+
+        class SlowTools:
+            async def handle(self, name: str, args: dict):
+                if name == "web_search":
+                    await asyncio.sleep(0.05)
+                    return "Async search result"
+                raise AssertionError(f"REST fallback should not run for live ask_screen: {name}")
+
+        runner = LiveSessionRunner(
+            audio_bridge=MagicMock(),
+            client_tools=SlowTools(),
+            trace_logger=self.trace,
+            frame_capturer=lambda: (b"\xff\xd8fakejpeg", "image/jpeg"),
+        )
+
+        async def _scenario() -> None:
+            session = FakeSession()
+            # 1. Slow tool (web_search) runs via Agent-2 non-blocking worker without setting tool_call_pending
+            tc_slow = SimpleNamespace(
+                function_calls=[SimpleNamespace(id="c1", name="web_search", args={"query": "ReLU"})]
+            )
+            immediate = await runner.handle_tool_call(session, tc_slow)
+            self.assertEqual(immediate, [])
+            self.assertFalse(runner.tool_call_pending)
+            await asyncio.sleep(0.12)
+            self.assertEqual(len(sent_responses), 1)
+            self.assertEqual(sent_responses[0].name, "web_search")
+            self.assertIn("Async search result", sent_responses[0].response["result"])
+
+            # 2. ask_screen pushes 1 JPEG frame directly into the live stream (<100ms, 0 REST calls)
+            tc_vision = SimpleNamespace(
+                function_calls=[SimpleNamespace(id="c2", name="ask_screen", args={"question": "What formula?"})]
+            )
+            with (
+                patch.object(gl, "is_dry_run_enabled", return_value=False),
+                patch.object(gl, "get_active_window_info", return_value={"title": "Chrome", "process": "chrome.exe", "app_hint": "chrome"}),
+            ):
+                vis_resps = await runner.handle_tool_call(session, tc_vision)
+            self.assertEqual(len(sent_videos), 1)
+            self.assertEqual(len(vis_resps), 1)
+            self.assertIn("live video stream", vis_resps[0].response["result"])
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

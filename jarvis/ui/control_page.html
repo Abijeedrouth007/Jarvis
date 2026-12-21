@@ -935,9 +935,24 @@
         </div>
       </section>
 
+      <section class="card" style="border-color: rgba(0, 229, 255, 0.36); box-shadow: 0 18px 42px rgba(0, 10, 32, 0.6), inset 0 1px 0 rgba(224, 247, 255, 0.22);">
+        <div class="card-title">
+          <span>Mobile Companion App (Direct Access)</span>
+          <span id="mobileBridgeBadge" class="pill" style="font-size:0.65rem;">Cloud 24/7</span>
+        </div>
+        <div class="row-between" style="gap:8px;">
+          <div style="font-size:0.82rem; color:var(--muted);" id="mobileHint">
+            Direct voice, Call Control &amp; 24/7 PC queue (Telegram stays active as backup).
+          </div>
+          <a id="btnOpenMobileApp" class="inline-btn" href="https://jarvis-call-worker.abijithrauth5.workers.dev/app" target="_blank" rel="noopener" style="text-decoration:none; flex-shrink:0;">
+            Open App
+          </a>
+        </div>
+      </section>
+
       <section class="card">
         <div class="card-title">
-          <span>Telegram Remote Bridge</span>
+          <span>Telegram Remote Bridge (Backup)</span>
           <span id="tgUptime"></span>
         </div>
         <div class="row-between">
@@ -978,7 +993,7 @@
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" style="display:none;" aria-hidden="true">
         <div class="card-title">
           <span>System-2 Task Plans</span>
           <span id="planCount"></span>
@@ -988,7 +1003,7 @@
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" style="display:none;" aria-hidden="true">
         <div class="card-title">
           <span>Learned Skills</span>
           <span id="skillCount"></span>
@@ -998,19 +1013,21 @@
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" style="display:none;" aria-hidden="true">
         <div class="card-title">
           <span>Activity Log</span>
-          <button class="inline-btn danger" style="padding:4px 10px; font-size:0.72rem;" onclick="sendAction('stop_all')">
-            Stop All
-          </button>
         </div>
         <div id="logBox" class="log-box"></div>
       </section>
 
       <div class="footer">
-        <span>J.A.R.V.I.S. Localhost HUD &bull; Zero-CDN Offline</span>
-        <span id="launcherUptime"></span>
+        <span>J.A.R.V.I.S. Localhost HUD</span>
+        <div style="display:flex; align-items:center; gap:10px;">
+          <span id="launcherUptime"></span>
+          <button class="inline-btn danger" style="padding:4px 10px; font-size:0.72rem;" onclick="sendAction('stop_all')">
+            Stop All
+          </button>
+        </div>
       </div>
     </div>
   </main>
@@ -1569,6 +1586,11 @@
       currentStatus = st;
       const voice = st.voice || {};
       const tg = st.telegram || {};
+      const mobile = st.mobile_app || {};
+      const openMobileBtn = document.getElementById("btnOpenMobileApp");
+      if (openMobileBtn && mobile.url) {
+        openMobileBtn.href = mobile.url;
+      }
       const cfg = st.config || {};
       const ready = st.env_ready || {};
 

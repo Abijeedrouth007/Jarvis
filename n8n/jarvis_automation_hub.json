@@ -190,6 +190,54 @@
               },
               "renameOutput": true,
               "outputKey": "search_drive"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-set-busy-mode",
+                    "leftValue": "={{ $json.body.action }}",
+                    "rightValue": "set_busy_mode",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "set_busy_mode"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-get-busy-mode",
+                    "leftValue": "={{ $json.body.action }}",
+                    "rightValue": "get_busy_mode",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "get_busy_mode"
             }
           ]
         },
@@ -367,8 +415,36 @@
     },
     {
       "parameters": {
+        "jsCode": "const store = $getWorkflowStaticData('global');\nconst body = $('Receive Jarvis request').first().json.body || {};\nconst isBusy = Boolean(body.busy);\nconst reason = isBusy ? String(body.reason || '').trim().slice(0, 100) : '';\nconst ringSeconds = Number.isFinite(Number(body.ring_seconds))\n  ? Math.max(0, Math.min(60, Number(body.ring_seconds)))\n  : (isBusy ? 0 : 15);\nconst greeting = String(body.greeting || '').trim() || (\n  isBusy\n    ? (reason\n        ? `Hello, I'm Jarvis — sir is busy right now (${reason}). Please leave your message with me, and I'll pass it along.`\n        : \"Hello, I'm Jarvis — sir is busy right now. Please leave your message with me, and I'll pass it along.\")\n    : \"Hello, I'm Jarvis — sir couldn't pick up right now. Please leave your message with me, and I'll pass it along.\"\n);\nconst updatedAt = String(body.updated_at || new Date().toISOString());\nstore.busyState = {\n  busy: isBusy,\n  reason,\n  ring_seconds: ringSeconds,\n  answer_immediately: isBusy || ringSeconds === 0,\n  greeting,\n  updated_at: updatedAt,\n};\nreturn [{ json: { status: 'ok', action: 'set_busy_mode', ...store.busyState } }];"
+      },
+      "id": "jarvis-hub-set-busy",
+      "name": "Save Busy Mode state",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        1540
+      ],
+      "notes": "Stateful persistence via $getWorkflowStaticData('global') requires a Code node."
+    },
+    {
+      "parameters": {
+        "jsCode": "const store = $getWorkflowStaticData('global');\nconst state = store.busyState || {\n  busy: false,\n  reason: '',\n  ring_seconds: 15,\n  answer_immediately: false,\n  greeting: \"Hello, I'm Jarvis — sir couldn't pick up right now. Please leave your message with me, and I'll pass it along.\",\n  updated_at: '',\n};\nreturn [{ json: { status: 'ok', action: 'get_busy_mode', ...state } }];"
+      },
+      "id": "jarvis-hub-get-busy",
+      "name": "Read Busy Mode state",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        1740
+      ],
+      "notes": "Reads persisted Busy Mode state from workflow static data."
+    },
+    {
+      "parameters": {
         "respondWith": "json",
-        "responseBody": "={{ { \"status\": \"error\", \"error\": \"unknown_action\", \"message\": \"Unsupported action: \" + ($json.body.action || \"<empty>\"), \"supported_actions\": [\"send_whatsapp\", \"draft_gmail\", \"send_gmail\", \"search_gmail\", \"search_notion\", \"save_notion_page\", \"search_drive\"] } }}",
+        "responseBody": "={{ { \"status\": \"error\", \"error\": \"unknown_action\", \"message\": \"Unsupported action: \" + ($('Receive Jarvis request').first().json.body.action || \"<empty>\"), \"supported_actions\": [\"send_whatsapp\", \"draft_gmail\", \"send_gmail\", \"search_gmail\", \"search_notion\", \"save_notion_page\", \"search_drive\", \"set_busy_mode\", \"get_busy_mode\"] } }}",
         "options": {
           "responseCode": 400
         }
@@ -379,7 +455,7 @@
       "typeVersion": 1.1,
       "position": [
         780,
-        1540
+        1940
       ]
     },
     {
@@ -402,9 +478,9 @@
     {
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={{ { \"status\": \"error\", \"error\": \"upstream_error\", \"message\": $json.error?.message || $json.message || \"n8n action failed\" } }}",
+        "responseBody": "={{ (() => { const err = $json.error; const msg = (typeof err === 'string' && err.trim()) ? err.trim() : (err?.description || err?.message || err?.error?.message || $json.description || $json.message || 'n8n action failed'); return { status: 'error', error: 'upstream_error', message: String(msg) }; })() }}",
         "options": {
-          "responseCode": "={{ /429|rate limit/i.test($json.error?.message || '') ? 429 : 422 }}"
+          "responseCode": "={{ /429|rate limit/i.test(String(typeof $json.error === 'string' ? $json.error : ($json.error?.description || $json.error?.message || $json.message || ''))) ? 429 : 422 }}"
         }
       },
       "id": "jarvis-hub-respond-5xx",
@@ -476,6 +552,20 @@
         [
           {
             "node": "Search Google Drive",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Save Busy Mode state",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Read Busy Mode state",
             "type": "main",
             "index": 0
           }
@@ -609,6 +699,28 @@
         [
           {
             "node": "Respond 5xx Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Busy Mode state": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Busy Mode state": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK",
             "type": "main",
             "index": 0
           }

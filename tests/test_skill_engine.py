@@ -516,6 +516,20 @@ class TestSkillEngine(unittest.TestCase):
         finally:
             tools.stop()
 
+    def test_dry_run_clipboard_and_pc_tools_emit_hard_not_executed_warning(self) -> None:
+        tools = create_client_tools(self.memory, trace_logger=self.trace, dry_run=True, mode="all", text_mode=True)
+        try:
+            clear_out = asyncio.run(tools.handle("read_clipboard", {"clear": True}))
+            self.assertIn("[DRY RUN]", clear_out)
+            self.assertIn("ACTION NOT EXECUTED", clear_out)
+            self.assertIn("Live Mode", clear_out)
+
+            copy_out = asyncio.run(tools.handle("screen_cursor", {"action": "copy", "text": "Hello"}))
+            self.assertIn("[DRY RUN]", copy_out)
+            self.assertIn("ACTION NOT EXECUTED", copy_out)
+        finally:
+            tools.stop()
+
     def test_control_ui_and_telegram_skill_approvals(self) -> None:
         self.registry.stage_version(
             slug="morning_brief",

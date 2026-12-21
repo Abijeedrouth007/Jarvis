@@ -20,6 +20,10 @@ SAFE_WITHOUT_CONFIRM_ACTIONS = frozenset(
         "search_notion",
         "save_notion_page",
         "search_drive",
+        "set_busy_mode",
+        "get_busy_mode",
+        "set_call_mode",
+        "get_call_mode",
     }
 )
 
@@ -70,11 +74,33 @@ def _truncate_preview(text: str, max_len: int = 120) -> str:
     return cleaned[: max_len - 1] + "…"
 
 
+def _resolve_default_country_code() -> str:
+    raw = (os.getenv("N8N_WHATSAPP_DEFAULT_COUNTRY_CODE") or "+91").strip()
+    digits = re.sub(r"\D+", "", raw)
+    return f"+{digits}" if digits else "+91"
+
+
 def _normalize_phone_number(raw: str) -> str | None:
     cleaned = re.sub(r"[\s\-()]+", "", str(raw or "").strip())
-    if _PHONE_RE.match(cleaned):
-        return cleaned
-    return None
+    if not cleaned:
+        return None
+    if cleaned.startswith("00") and cleaned[2:].isdigit():
+        cleaned = "+" + cleaned[2:]
+    if not cleaned.startswith("+"):
+        if re.fullmatch(r"\d{10}", cleaned):
+            cleaned = f"{_resolve_default_country_code()}{cleaned}"
+        elif re.fullmatch(r"0\d{10}", cleaned):
+            cleaned = f"{_resolve_default_country_code()}{cleaned[1:]}"
+        elif re.fullmatch(r"\d{11,15}", cleaned):
+            cleaned = f"+{cleaned}"
+        else:
+            return None
+    if not _PHONE_RE.match(cleaned):
+        return None
+    # Guard against common voice-transcription typos on +91 numbers (must be +91 + 10 digits)
+    if cleaned.startswith("+91") and len(cleaned) != 13:
+        return None
+    return cleaned
 
 
 def _resolve_whatsapp_recipient(raw_to: str, memory: Any | None = None) -> tuple[str | None, str | None]:
@@ -226,26 +252,38 @@ def trigger_n8n_automation(
             f"with payload keys: {', '.join(sorted(body.keys()))}."
         )
 
-    url = (webhook_url or resolve_n8n_webhook_url() or "").strip()
-    if not url:
-        return (
-            "n8n is not configured yet. Set N8N_WEBHOOK_URL in your .env file "
-            "to your n8n Jarvis Automation Hub webhook URL."
-        )
-
-    secret = webhook_secret if webhook_secret is not None else resolve_n8n_webhook_secret()
-    headers = {"Content-Type": "application/json"}
-    if secret:
-        headers["X-Jarvis-Secret"] = secret
-
     req_timeout = timeout
     if req_timeout is None:
         try:
             req_timeout = float(os.getenv("N8N_TIMEOUT_SECONDS", str(DEFAULT_N8N_TIMEOUT_SECS)))
         except ValueError:
             req_timeout = DEFAULT_N8N_TIMEOUT_SECS
-
     req_timeout = max(1.0, float(req_timeout))
+
+    # Prefer direct Python integrations (zero n8n Cloud trial dependency) unless an explicit webhook_url was passed
+    if webhook_url is None:
+        from jarvis.integrations.direct_automations import try_direct_automation
+
+        direct_result = try_direct_automation(normalized_action, body, timeout=req_timeout)
+        if direct_result is not None:
+            return direct_result
+
+    url = (webhook_url or resolve_n8n_webhook_url() or "").strip()
+    if not url:
+        if normalized_action == "send_whatsapp":
+            return (
+                "WhatsApp direct sending is not configured yet. Set WHATSAPP_ACCESS_TOKEN (with "
+                "WHATSAPP_PHONE_NUMBER_ID) or TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN + TWILIO_WHATSAPP_FROM in .env."
+            )
+        return (
+            "No direct integration or n8n webhook is configured for this action yet. "
+            "Configure direct credentials (Google OAuth / WHATSAPP_ACCESS_TOKEN / NOTION_API_KEY) or N8N_WEBHOOK_URL in .env."
+        )
+
+    secret = webhook_secret if webhook_secret is not None else resolve_n8n_webhook_secret()
+    headers = {"Content-Type": "application/json"}
+    if secret:
+        headers["X-Jarvis-Secret"] = secret
 
     try:
         resp = requests.post(url, json=body, headers=headers, timeout=req_timeout)
@@ -309,6 +347,16 @@ def trigger_n8n_automation(
         return f"Done. Email sent to {body['to']} with subject '{body['subject']}'."
     if normalized_action == "save_notion_page":
         return f"Done. Saved Notion page '{body['title']}' via n8n."
+    if normalized_action == "set_busy_mode":
+        is_busy = bool(data.get("busy", body.get("busy")))
+        ring_secs = data.get("ring_seconds", body.get("ring_seconds", 0 if is_busy else 15))
+        return f"Done. Busy Mode synced to n8n ({'ON' if is_busy else 'OFF'}, ring={ring_secs}s)."
+    if normalized_action == "get_busy_mode":
+        is_busy = bool(data.get("busy"))
+        ring_secs = data.get("ring_seconds", 0 if is_busy else 15)
+        reason = str(data.get("reason") or "").strip()
+        suffix = f" ({reason})" if is_busy and reason else ""
+        return f"n8n Busy Mode is {'ON' if is_busy else 'OFF'}{suffix} (ring={ring_secs}s)."
     if normalized_action in {"search_gmail", "search_notion", "search_drive"}:
         from jarvis.core.content_safety import sanitize_external_message
 

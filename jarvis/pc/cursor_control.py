@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from jarvis.pc.app_agents import resolve_app_agent_hint
 from jarvis.pc.shortcut_registry import send_key_combo
 from jarvis.pc.uia_locator import locate_uia_target
 from jarvis.pc.ui_monitor import get_default_ui_observer
@@ -438,6 +439,7 @@ def screen_cursor(
     dry_run: bool = True,
     locator: Callable[[str], dict[str, Any]] | None = None,
     uia_locator: Callable[[str], dict[str, Any]] | None = None,
+    som_locator: Callable[[str], dict[str, Any]] | None = None,
     vision_locator: Callable[[str], dict[str, Any]] | None = None,
     mover: Callable[[int, int], Any] | None = None,
     clicker: Callable[[str], None] | None = None,
@@ -579,12 +581,31 @@ def screen_cursor(
         if not isinstance(uia_result, dict):
             uia_result = effective_uia(cleaned_target)
         uia_status = str((uia_result or {}).get("status") or "not_found").strip().lower()
+        if uia_status not in {"found", "ambiguous"}:
+            # UFO-style AppAgent UIA hint retry (e.g. WhatsApp 'chat input' -> 'Type a message')
+            win_info_hint = _safe_read_window(effective_window_reader)
+            suggestion = resolve_app_agent_hint(win_info_hint.get("app_hint", ""), cleaned_target)
+            if suggestion is not None and suggestion.strategy == "uia_hint" and suggestion.value.lower() != cleaned_target.lower():
+                hinted_res = effective_uia(suggestion.value)
+                if isinstance(hinted_res, dict) and str(hinted_res.get("status") or "").lower() in {"found", "ambiguous"}:
+                    uia_result = hinted_res
+                    uia_status = str(hinted_res.get("status") or "").lower()
+
         if isinstance(uia_result, dict) and uia_status in {"found", "ambiguous"}:
             location = uia_result
             locator_used = str(uia_result.get("locator") or "uia")
         else:
-            location = effective_vision(cleaned_target)
-            locator_used = str((location or {}).get("locator") or "vision")
+            som_res = som_locator(cleaned_target) if som_locator is not None else None
+            if isinstance(som_res, dict) and som_res.get("found") and "x" in som_res and "y" in som_res:
+                location = {
+                    "status": "found",
+                    "locator": "som",
+                    "matches": [{"x": int(som_res["x"]), "y": int(som_res["y"]), "label": str(som_res.get("label") or cleaned_target)}],
+                }
+                locator_used = "som"
+            else:
+                location = effective_vision(cleaned_target)
+                locator_used = str((location or {}).get("locator") or "vision")
 
     if not isinstance(location, dict):
         if trace_logger is not None:

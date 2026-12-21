@@ -19,6 +19,7 @@ import urllib.request
 
 from dotenv import load_dotenv
 
+from jarvis.core.busy_mode import format_busy_status, get_busy_mode, set_busy_mode, set_call_mode
 from jarvis.core.memory import JarvisMemory
 from jarvis.core.skill_author import format_skill_preview
 from jarvis.core.skill_registry import SkillRegistry
@@ -766,6 +767,8 @@ class TelegramJarvisBridge:
     def _build_start_keyboard(self) -> Any:
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+        busy_state = get_busy_mode(self.memory)
+        busy_label = "🔴 Busy Mode: ON" if busy_state["busy"] else "🟢 Busy Mode: OFF"
         return InlineKeyboardMarkup(
             [
                 [
@@ -780,7 +783,146 @@ class TelegramJarvisBridge:
                     InlineKeyboardButton("📊 PC Status", callback_data="ctl:pc_status"),
                     InlineKeyboardButton("📅 Schedule", callback_data="ctl:schedule"),
                 ],
+                [
+                    InlineKeyboardButton(busy_label, callback_data="ctl:toggle_busy"),
+                ],
             ]
+        )
+
+    @staticmethod
+    def _build_busy_keyboard(is_busy: bool, call_mode: str = "elevenlabs") -> Any:
+        try:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+            return InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "🔴 Turn Busy ON (0s ring)" if not is_busy else "🔴 Keep Busy ON",
+                            callback_data="ctl:busy_on",
+                        ),
+                        InlineKeyboardButton(
+                            "🟢 Turn Busy OFF (15s ring)" if is_busy else "🟢 Keep Busy OFF",
+                            callback_data="ctl:busy_off",
+                        ),
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "📼 Voicemail Switchback (0 tokens)"
+                            if call_mode != "voicemail"
+                            else "📼 Voicemail Active ✓",
+                            callback_data="ctl:callmode_voicemail",
+                        ),
+                        InlineKeyboardButton(
+                            "🤖 ElevenLabs AI"
+                            if call_mode != "elevenlabs"
+                            else "🤖 ElevenLabs Active ✓",
+                            callback_data="ctl:callmode_elevenlabs",
+                        ),
+                    ],
+                ]
+            )
+        except Exception:
+            return None
+
+    async def handle_callmode(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "callmode"):
+            return
+        raw_text = str(getattr(update.message, "text", "") or "").strip()
+        parts = raw_text.split(maxsplit=1)
+        sub = parts[1].strip().lower() if len(parts) > 1 else ""
+
+        if sub in {"", "status"}:
+            state = get_busy_mode(self.memory)
+            await self._send_plain(
+                update.message,
+                format_busy_status(state) + "\nUse `/callmode voicemail` (0 ElevenLabs tokens) or `/callmode elevenlabs`.",
+                reply_markup=self._build_busy_keyboard(bool(state["busy"]), str(state["call_mode"])),
+            )
+            return
+
+        state, msg = await asyncio.to_thread(
+            set_call_mode,
+            self.memory,
+            mode=sub,
+            sync_n8n=True,
+            dry_run=self.dry_run,
+        )
+        if self.trace_logger is not None:
+            self.trace_logger.log(
+                "telegram_call_mode",
+                user_id=int(uid),
+                call_mode=str(state["call_mode"]),
+            )
+        await self._send_plain(
+            update.message,
+            msg,
+            reply_markup=self._build_busy_keyboard(bool(state["busy"]), str(state["call_mode"])),
+        )
+
+    async def handle_busy(self, update: Any, context: Any) -> None:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if not self._check_auth(uid, "busy"):
+            return
+        raw_text = str(getattr(update.message, "text", "") or "").strip()
+        parts = raw_text.split(maxsplit=2)
+        sub = parts[1].strip().lower() if len(parts) > 1 else ""
+        reason = parts[2].strip() if len(parts) > 2 else ""
+
+        if sub in {"", "status"}:
+            state = get_busy_mode(self.memory)
+            await self._send_plain(
+                update.message,
+                format_busy_status(state) + "\nUse `/busy on [reason]` or `/busy off`.",
+                reply_markup=self._build_busy_keyboard(bool(state["busy"]), str(state["call_mode"])),
+            )
+            return
+
+        if sub in {"on", "true", "1", "enable", "busy"}:
+            state, msg = await asyncio.to_thread(
+                set_busy_mode,
+                self.memory,
+                busy=True,
+                reason=reason,
+                sync_n8n=True,
+                dry_run=self.dry_run,
+            )
+        elif sub in {"off", "false", "0", "disable", "free", "available"}:
+            state, msg = await asyncio.to_thread(
+                set_busy_mode,
+                self.memory,
+                busy=False,
+                reason="",
+                sync_n8n=True,
+                dry_run=self.dry_run,
+            )
+        else:
+            # Treat `/busy in a meeting` as `/busy on in a meeting`
+            full_reason = " ".join(parts[1:]).strip()
+            state, msg = await asyncio.to_thread(
+                set_busy_mode,
+                self.memory,
+                busy=True,
+                reason=full_reason,
+                sync_n8n=True,
+                dry_run=self.dry_run,
+            )
+
+        if self.trace_logger is not None:
+            self.trace_logger.log(
+                "telegram_busy_mode",
+                user_id=int(uid),
+                busy=bool(state["busy"]),
+                reason=str(state.get("reason") or ""),
+                ring_seconds=int(state.get("ring_seconds", 0)),
+            )
+        await self._send_plain(
+            update.message,
+            msg,
+            reply_markup=self._build_busy_keyboard(bool(state["busy"]), str(state["call_mode"])),
         )
 
     async def handle_start(self, update: Any, context: Any) -> None:
@@ -1211,6 +1353,53 @@ class TelegramJarvisBridge:
             await self._send_plain(query.message, reply, reply_markup=markup)
             return
 
+        if ctl_action in {"toggle_busy", "busy_on", "busy_off"}:
+            current = get_busy_mode(self.memory)
+            target_busy = (not bool(current["busy"])) if ctl_action == "toggle_busy" else (ctl_action == "busy_on")
+            state, msg = await asyncio.to_thread(
+                set_busy_mode,
+                self.memory,
+                busy=target_busy,
+                reason="",
+                sync_n8n=True,
+                dry_run=self.dry_run,
+            )
+            if self.trace_logger is not None:
+                self.trace_logger.log(
+                    "telegram_busy_mode",
+                    user_id=user_id,
+                    busy=bool(state["busy"]),
+                    ring_seconds=int(state.get("ring_seconds", 0)),
+                )
+            await self._send_plain(
+                query.message,
+                msg,
+                reply_markup=self._build_busy_keyboard(bool(state["busy"]), str(state["call_mode"])),
+            )
+            return
+
+        if ctl_action in {"callmode_voicemail", "callmode_elevenlabs"}:
+            target_mode = "voicemail" if ctl_action == "callmode_voicemail" else "elevenlabs"
+            state, msg = await asyncio.to_thread(
+                set_call_mode,
+                self.memory,
+                mode=target_mode,
+                sync_n8n=True,
+                dry_run=self.dry_run,
+            )
+            if self.trace_logger is not None:
+                self.trace_logger.log(
+                    "telegram_call_mode",
+                    user_id=user_id,
+                    call_mode=str(state["call_mode"]),
+                )
+            await self._send_plain(
+                query.message,
+                msg,
+                reply_markup=self._build_busy_keyboard(bool(state["busy"]), str(state["call_mode"])),
+            )
+            return
+
         await query.message.reply_text("Unknown control button.", parse_mode=None)
 
 
@@ -1346,6 +1535,8 @@ def main(argv: list[str] | None = None) -> None:
         application.add_handler(CommandHandler("plan", bridge.handle_plan))
         application.add_handler(CommandHandler("plans", bridge.handle_plans))
         application.add_handler(CommandHandler("skills", bridge.handle_skills))
+        application.add_handler(CommandHandler("busy", bridge.handle_busy))
+        application.add_handler(CommandHandler("callmode", bridge.handle_callmode))
         application.add_handler(CommandHandler("stop", bridge.handle_stop))
         application.add_handler(CommandHandler("end", bridge.handle_stop))
         application.add_handler(CallbackQueryHandler(bridge.handle_callback))
