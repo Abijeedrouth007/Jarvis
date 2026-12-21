@@ -1,0 +1,101 @@
+name: Jarvis + Strix Security Gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      scan_mode:
+        description: "Strix scan depth (quick or standard)"
+        required: false
+        default: "quick"
+        type: choice
+        options:
+          - quick
+          - standard
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  jarvis-offline-gate:
+    name: Jarvis Unit Tests & 45-Case Security Evals
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight Jarvis dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 >/dev/null
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile core modules
+        run: python -m compileall -q jarvis cloud-sandbox evals.py voice_assistant.py
+
+      - name: Run Jarvis Security Eval Gate (evals.py)
+        env:
+          DRY_RUN: "true"
+          JARVIS_AUDIO_CUES: "false"
+        run: python evals.py
+
+      - name: Run Offline Unit Test Suite
+        env:
+          DRY_RUN: "true"
+          JARVIS_AUDIO_CUES: "false"
+        run: python -m unittest discover -s tests
+
+  strix-security-scan:
+    name: Strix Autonomous Security Scan (usestrix/strix)
+    runs-on: ubuntu-latest
+    needs: jarvis-offline-gate
+    steps:
+      - name: Checkout repository (full history for diff-scoped scan)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check LLM API key availability
+        id: key_check
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY || secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "$LLM_API_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Strix AI scan because neither LLM_API_KEY nor GEMINI_API_KEY is set in GitHub Actions Secrets."
+          fi
+
+      - name: Install Strix CLI
+        if: steps.key_check.outputs.has_key == 'true'
+        run: |
+          curl -sSL https://strix.ai/install | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run Strix Security Scan (Headless)
+        if: steps.key_check.outputs.has_key == 'true'
+        env:
+          STRIX_LLM: ${{ vars.STRIX_LLM || 'gemini/gemini-2.5-flash' }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY || secrets.GEMINI_API_KEY }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            strix -n \
+              --target ./ \
+              --scan-mode quick \
+              --scope-mode diff \
+              --diff-base "origin/${{ github.base_ref }}" \
+              --fail-on high
+          else
+            strix -n \
+              --target ./ \
+              --scan-mode "${{ github.event.inputs.scan_mode || 'quick' }}" \
+              --fail-on high
+          fi

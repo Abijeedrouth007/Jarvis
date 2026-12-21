@@ -82,3 +82,18 @@ services:
     networks:
       - jarvis_internal
     restart: unless-stopped
+
+  strix:
+    image: python:3.12-slim
+    profiles: ["security"]
+    container_name: jarvis-cloud-strix
+    working_dir: /target
+    volumes:
+      - ..:/target:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - STRIX_LLM=${STRIX_LLM:-gemini/gemini-2.5-flash}
+      - LLM_API_KEY=${LLM_API_KEY:-${GEMINI_API_KEY:-}}
+    command: ["sh", "-c", "apt-get update -qq && apt-get install -y -qq curl git docker.io >/dev/null && curl -sSL https://strix.ai/install | bash && ~/.local/bin/strix -n --target /target --scan-mode quick --fail-on high"]
+    networks:
+      - jarvis_internal
