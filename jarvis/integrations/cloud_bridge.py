@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -78,7 +79,9 @@ def _resolve_host_via_doh(hostname: str, *, timeout: float = 3.0) -> str | None:
                 for ans in answers:
                     if int(ans.get("type", 0)) == 1 and ans.get("data"):
                         ip = str(ans["data"]).strip()
-                        socket.inet_aton(ip)
+                        ip_obj = ipaddress.ip_address(ip)
+                        if ip_obj.version != 4 or not ip_obj.is_global:
+                            continue
                         with _DOH_LOCK:
                             _DOH_CACHE[host] = (ip, now + _DOH_CACHE_TTL_SECS)
                         return ip

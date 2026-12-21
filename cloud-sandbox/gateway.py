@@ -56,7 +56,7 @@ class GatewayState:
     config: GatewayConfig
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _ip_hits: dict[str, deque[float]] = field(default_factory=dict)
-    _used_approval_tokens: set[str] = field(default_factory=set)
+    _used_approval_tokens: deque[str] = field(default_factory=lambda: deque(maxlen=4096))
 
     def check_auth(self, auth_header: str) -> bool:
         raw = str(auth_header or "").strip()
@@ -71,6 +71,10 @@ class GatewayState:
         ts = time.monotonic() if now is None else float(now)
         window_start = ts - 60.0
         with self._lock:
+            if len(self._ip_hits) > 2048 and client_ip not in self._ip_hits:
+                stale_ips = [ip for ip, dq in self._ip_hits.items() if not dq or dq[-1] < window_start]
+                for ip in stale_ips:
+                    self._ip_hits.pop(ip, None)
             q = self._ip_hits.setdefault(client_ip, deque())
             while q and q[0] < window_start:
                 q.popleft()
@@ -92,7 +96,7 @@ class GatewayState:
         with self._lock:
             if tok in self._used_approval_tokens:
                 return False, "Approval token has already been used (replay blocked)."
-            self._used_approval_tokens.add(tok)
+            self._used_approval_tokens.append(tok)
         return True, "ok"
 
 
@@ -258,7 +262,11 @@ def handle_gateway_request(
 def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
     class _Handler(BaseHTTPRequestHandler):
         def _dispatch(self, method: str) -> None:
-            content_len = int(self.headers.get("Content-Length") or "0")
+            raw_cl = str(self.headers.get("Content-Length") or "0").strip()
+            if not raw_cl.isdigit():
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length header."})
+                return
+            content_len = int(raw_cl)
             if content_len > state.config.max_body_bytes:
                 self._send_json(413, {"ok": False, "error": "Payload too large."})
                 return

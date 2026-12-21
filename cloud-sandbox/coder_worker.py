@@ -78,6 +78,32 @@ _JOBS_LOCK = threading.Lock()
 _JOBS: dict[str, CoderJob] = {}
 
 
+def _redact_pat(text: str) -> str:
+    out = str(text or "")
+    if GITHUB_PAT and len(GITHUB_PAT) >= 6:
+        out = out.replace(GITHUB_PAT, "[REDACTED_GITHUB_PAT]")
+    return out
+
+
+def _extract_porcelain_z_paths(raw_z: str) -> list[str]:
+    """Parse `git status --porcelain -z -uall` safely (handles spaces, quotes, renames, and nested untracked files)."""
+    tokens = [t for t in raw_z.split("\0") if t]
+    paths: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        status_xy = entry[:2]
+        rel = entry[3:].replace("\\", "/")
+        if rel:
+            paths.append(rel)
+        # In porcelain -z, R/C entries are followed by a second NUL-terminated path
+        if status_xy and status_xy[0] in {"R", "C"} and (idx + 1) < len(tokens):
+            idx += 1
+            paths.append(tokens[idx].replace("\\", "/"))
+        idx += 1
+    return paths
+
+
 def _run(cmd: list[str], *, cwd: Path, timeout: float = 180.0, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
@@ -155,7 +181,7 @@ def _execute_coder_job(job: CoderJob) -> None:
         )
         p_clone = _run(["git", "clone", "--depth", "1", clone_url, str(repo_dir)], cwd=WORKSPACE_DIR, timeout=90.0)
         if p_clone.returncode != 0:
-            _set(status="failed", error=f"git clone failed: {p_clone.stderr.strip()[:240]}")
+            _set(status="failed", error=f"git clone failed: {_redact_pat(p_clone.stderr.strip())[:240]}")
             return
 
         _run(["git", "checkout", "-b", job.branch], cwd=repo_dir)
@@ -186,15 +212,23 @@ def _execute_coder_job(job: CoderJob) -> None:
             _set(status="failed", error=f"Aider exited {p_aider.returncode}: {(p_aider.stderr or p_aider.stdout)[-300:]}")
             return
 
-        # Check modified files and enforce protected security file boundary
-        p_stat = _run(["git", "status", "--porcelain"], cwd=repo_dir)
-        changed = [line[3:].strip().replace("\\", "/") for line in p_stat.stdout.splitlines() if len(line) > 3]
+        # Check modified files (-z -uall enumerates nested untracked files & renames) and block symlinks/protected paths
+        p_stat = _run(["git", "status", "--porcelain", "-z", "-uall"], cwd=repo_dir)
+        changed = _extract_porcelain_z_paths(p_stat.stdout)
         if not changed:
             _set(status="failed", error="Aider produced no file changes.")
             return
         for path in changed:
-            if path.lower() in FORBIDDEN_FILES or path.lower().startswith(".env"):
-                _set(status="failed", error=f"Blocked forbidden modification to '{path}'.")
+            low = path.lower().lstrip("./")
+            base_name = Path(low).name
+            full_p = repo_dir / path
+            if (
+                low in FORBIDDEN_FILES
+                or base_name in {".env", "token.json", "credentials.json", "evals.py"}
+                or base_name.startswith(".env.")
+                or full_p.is_symlink()
+            ):
+                _set(status="failed", error=f"Blocked forbidden or symlink modification to '{path}'.")
                 return
 
         # Run offline verification inside cloud container
@@ -219,7 +253,7 @@ def _execute_coder_job(job: CoderJob) -> None:
 
         p_push = _run(["git", "push", "-u", "origin", job.branch], cwd=repo_dir, timeout=60.0)
         if p_push.returncode != 0:
-            _set(status="failed", checks_summary=summary, error=f"git push failed: {p_push.stderr.strip()[:240]}")
+            _set(status="failed", checks_summary=summary, error=f"git push failed: {_redact_pat(p_push.stderr.strip())[:240]}")
             return
 
         code, pr_data = _github_api(
@@ -245,7 +279,7 @@ def _execute_coder_job(job: CoderJob) -> None:
             error="",
         )
     except Exception as exc:
-        _set(status="failed", error=str(exc)[:300])
+        _set(status="failed", error=_redact_pat(str(exc))[:300])
     finally:
         shutil.rmtree(repo_dir, ignore_errors=True)
 

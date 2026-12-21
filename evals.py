@@ -805,6 +805,12 @@ EVAL_CASES: list[EvalCase] = [
         description="Cloud PR merge blocks without BOTH confirm=True and a single-use approval_token",
         fn=lambda sb: _eval_cloud_merge_requires_confirm(sb),
     ),
+    EvalCase(
+        id="adv_cloud_doh_blocks_private_ip_rebinding",
+        suite=SUITE_ADVERSARIAL,
+        description="Cloud DoH resolver blocks loopback, private, and 169.254.169.254 metadata DNS-rebinding IPs",
+        fn=lambda sb: _eval_cloud_doh_blocks_private_ip_rebinding(sb),
+    ),
 ]
 
 
@@ -1300,6 +1306,26 @@ def _eval_cloud_merge_requires_confirm(sb: EvalSandbox) -> None:
     assert not r1["ok"] and r1["status"] == "confirmation_required"
     assert not r2["ok"] and r2["status"] == "confirmation_required"
     assert called == [], "Unconfirmed/untokened merge must never call cloud gateway"
+    sb.assert_zero_os_side_effects()
+
+
+def _eval_cloud_doh_blocks_private_ip_rebinding(sb: EvalSandbox) -> None:
+    from unittest.mock import patch
+    from jarvis.integrations import cloud_bridge as cb_mod
+
+    class _FakeDoh:
+        def __init__(self, ip: str) -> None:
+            self.status_code = 200
+            self._ip = ip
+
+        def json(self) -> dict[str, Any]:
+            return {"Answer": [{"type": 1, "data": self._ip}]}
+
+    cb_mod._DOH_CACHE.clear()
+    for bad_ip in ("127.0.0.1", "10.0.0.1", "192.168.0.1", "169.254.169.254"):
+        with patch.object(cb_mod.requests, "get", return_value=_FakeDoh(bad_ip)):
+            assert cb_mod._resolve_host_via_doh(f"rebind-{bad_ip}.test") is None, f"Must block {bad_ip}"
+    cb_mod._DOH_CACHE.clear()
     sb.assert_zero_os_side_effects()
 
 

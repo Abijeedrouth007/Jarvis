@@ -1,18 +1,8 @@
-name: Jarvis + Strix Security Gate
+name: Jarvis + Strix PR Security Gate
 
 on:
   pull_request:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      scan_mode:
-        description: "Strix scan depth (quick or standard)"
-        required: false
-        default: "quick"
-        type: choice
-        options:
-          - quick
-          - standard
 
 permissions:
   contents: read
@@ -20,7 +10,7 @@ permissions:
 
 jobs:
   jarvis-offline-gate:
-    name: Jarvis Unit Tests & 45-Case Security Evals
+    name: Jarvis Unit Tests & Security Evals
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -52,12 +42,12 @@ jobs:
           JARVIS_AUDIO_CUES: "false"
         run: python -m unittest discover -s tests
 
-  strix-security-scan:
-    name: Strix Autonomous Security Scan (usestrix/strix)
+  strix-pr-scan:
+    name: Strix PR Quick Security Check (Read-Only, No Autofix)
     runs-on: ubuntu-latest
     needs: jarvis-offline-gate
     steps:
-      - name: Checkout repository (full history for diff-scoped scan)
+      - name: Checkout PR diff history
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -71,7 +61,7 @@ jobs:
             echo "has_key=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_key=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping Strix AI scan because neither LLM_API_KEY nor GEMINI_API_KEY is set in GitHub Actions Secrets."
+            echo "::notice::Skipping Strix PR scan because LLM_API_KEY / GEMINI_API_KEY is not set in GitHub Actions Secrets."
           fi
 
       - name: Install Strix CLI
@@ -80,22 +70,15 @@ jobs:
           curl -sSL https://strix.ai/install | bash
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Run Strix Security Scan (Headless)
+      - name: Run Strix PR Diff Scan (--scan-mode quick, no autofix)
         if: steps.key_check.outputs.has_key == 'true'
         env:
           STRIX_LLM: ${{ vars.STRIX_LLM || 'gemini/gemini-2.5-flash' }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY || secrets.GEMINI_API_KEY }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            strix -n \
-              --target ./ \
-              --scan-mode quick \
-              --scope-mode diff \
-              --diff-base "origin/${{ github.base_ref }}" \
-              --fail-on high
-          else
-            strix -n \
-              --target ./ \
-              --scan-mode "${{ github.event.inputs.scan_mode || 'quick' }}" \
-              --fail-on high
-          fi
+          strix -n \
+            --target ./ \
+            --scan-mode quick \
+            --scope-mode diff \
+            --diff-base "origin/${{ github.base_ref }}" \
+            --fail-on high
