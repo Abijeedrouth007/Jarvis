@@ -1173,7 +1173,7 @@ def create_client_tools(
                 _, msg = reject_proposal(pid, repo_root=repo_root, memory=memory)
                 return msg
 
-        if action in {"cloud_status", "cloud_brain", "cloud_evolve", "cloud_merge"}:
+        if action in {"cloud_status", "cloud_brain", "cloud_evolve", "cloud_job", "cloud_merge"}:
             from jarvis.integrations.cloud_bridge import CloudBridgeClient
 
             bridge = CloudBridgeClient()
@@ -1184,6 +1184,16 @@ def create_client_tools(
                 if not st.get("ok"):
                     return f"Cloud sandbox unavailable ({st.get('status', 'error')}): {st.get('error', '')}"
                 return f"Cloud sandbox online (repo={st.get('allowed_repo')}, services={st.get('services')})."
+
+            if action == "cloud_job":
+                jid = name or goal
+                res = bridge.cloud_coder_job(jid)
+                if not res.get("ok"):
+                    return f"Cloud job ({res.get('status', 'error')}): {res.get('error', 'unavailable')}"
+                pr_info = f" PR #{res['pr_number']} ({res['pr_url']})" if res.get("pr_number") else ""
+                checks = f" [{res['checks_summary']}]" if res.get("checks_summary") else ""
+                err = f" Error: {res['error']}" if res.get("error") else ""
+                return f"Cloud job {res.get('job_id')}: status={res.get('status')}, branch={res.get('branch')}{pr_info}{checks}{err}"
 
             if action == "cloud_brain":
                 q = goal or name

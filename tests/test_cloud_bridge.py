@@ -105,61 +105,62 @@ class TestCloudBridgeAndGateway(unittest.TestCase):
         state = gw.GatewayState(config=cfg)
         auth_hdr = {"Authorization": f"Bearer {'S' * 40}"}
 
-        # 401 on missing/bad auth
-        code, _ = gw.handle_gateway_request(state, method="GET", path="/health", headers={}, raw_body=b"")
-        self.assertEqual(code, 401)
+        with patch.object(gw, "_proxy_internal_json", return_value=None):
+            # 401 on missing/bad auth
+            code, _ = gw.handle_gateway_request(state, method="GET", path="/health", headers={}, raw_body=b"")
+            self.assertEqual(code, 401)
 
-        # 200 on valid health
-        code, body = gw.handle_gateway_request(state, method="GET", path="/health", headers=auth_hdr, raw_body=b"")
-        self.assertEqual(code, 200)
-        self.assertTrue(body["ok"])
-        self.assertTrue(body["services"]["coder"])
-        self.assertFalse(body["services"]["brain"])
+            # 200 on valid health
+            code, body = gw.handle_gateway_request(state, method="GET", path="/health", headers=auth_hdr, raw_body=b"")
+            self.assertEqual(code, 200)
+            self.assertTrue(body["ok"])
+            self.assertTrue(body["services"]["coder"])
+            self.assertFalse(body["services"]["brain"])
 
-        # 413 on oversized payload
-        code, _ = gw.handle_gateway_request(
-            state, method="POST", path="/v1/coder/propose", headers=auth_hdr, raw_body=b"x" * 300
-        )
-        self.assertEqual(code, 413)
+            # 413 on oversized payload
+            code, _ = gw.handle_gateway_request(
+                state, method="POST", path="/v1/coder/propose", headers=auth_hdr, raw_body=b"x" * 300
+            )
+            self.assertEqual(code, 413)
 
-        # 403 on non-allowlisted repo
-        code, _ = gw.handle_gateway_request(
-            state,
-            method="POST",
-            path="/v1/coder/propose",
-            headers=auth_hdr,
-            raw_body=json.dumps({"repo": "evil/Other", "goal": "hack"}).encode(),
-        )
-        self.assertEqual(code, 403)
+            # 403 on non-allowlisted repo
+            code, _ = gw.handle_gateway_request(
+                state,
+                method="POST",
+                path="/v1/coder/propose",
+                headers=auth_hdr,
+                raw_body=json.dumps({"repo": "evil/Other", "goal": "hack"}).encode(),
+            )
+            self.assertEqual(code, 403)
 
-        # 202 on allowlisted repo -> jarvis-cloud/* branch namespace
-        code, body = gw.handle_gateway_request(
-            state,
-            method="POST",
-            path="/v1/coder/propose",
-            headers=auth_hdr,
-            raw_body=json.dumps({"repo": "abhi/Jarvis", "goal": "Optimize parser"}).encode(),
-        )
-        self.assertEqual(code, 202)
-        self.assertTrue(body["branch"].startswith("jarvis-cloud/"))
+            # 202 on allowlisted repo -> jarvis-cloud/* branch namespace
+            code, body = gw.handle_gateway_request(
+                state,
+                method="POST",
+                path="/v1/coder/propose",
+                headers=auth_hdr,
+                raw_body=json.dumps({"repo": "abhi/Jarvis", "goal": "Optimize parser"}).encode(),
+            )
+            self.assertEqual(code, 202)
+            self.assertTrue(body["branch"].startswith("jarvis-cloud/"))
 
-        # Merge rejects bare confirm=True without approval_token
-        code, _ = gw.handle_gateway_request(
-            state,
-            method="POST",
-            path="/v1/coder/merge",
-            headers=auth_hdr,
-            raw_body=json.dumps({"pr_id": 7, "confirm": True}).encode(),
-        )
-        self.assertEqual(code, 403)
+            # Merge rejects bare confirm=True without approval_token
+            code, _ = gw.handle_gateway_request(
+                state,
+                method="POST",
+                path="/v1/coder/merge",
+                headers=auth_hdr,
+                raw_body=json.dumps({"pr_id": 7, "confirm": True}).encode(),
+            )
+            self.assertEqual(code, 403)
 
-        # Merge succeeds once with valid single-use approval_token, then blocks replay!
-        tok = "human_approved_token_123456"
-        merge_body = json.dumps({"pr_id": 7, "approval_token": tok}).encode()
-        code1, _ = gw.handle_gateway_request(state, method="POST", path="/v1/coder/merge", headers=auth_hdr, raw_body=merge_body)
-        code2, _ = gw.handle_gateway_request(state, method="POST", path="/v1/coder/merge", headers=auth_hdr, raw_body=merge_body)
-        self.assertEqual(code1, 200)
-        self.assertEqual(code2, 403)
+            # Merge succeeds once with valid single-use approval_token, then blocks replay!
+            tok = "human_approved_token_123456"
+            merge_body = json.dumps({"pr_id": 7, "approval_token": tok}).encode()
+            code1, _ = gw.handle_gateway_request(state, method="POST", path="/v1/coder/merge", headers=auth_hdr, raw_body=merge_body)
+            code2, _ = gw.handle_gateway_request(state, method="POST", path="/v1/coder/merge", headers=auth_hdr, raw_body=merge_body)
+            self.assertEqual(code1, 200)
+            self.assertEqual(code2, 403)
 
     def test_cloud_cli_shortcuts(self) -> None:
         self.assertEqual(parse_text_command("cloud status"), ("manage_skills", {"action": "cloud_status"}))

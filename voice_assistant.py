@@ -1093,6 +1093,10 @@ def parse_text_command(raw: str) -> tuple[str, dict[str, object]] | None:
             if not rest:
                 raise ValueError("Usage: cloud evolve <goal>")
             return "manage_skills", {"action": "cloud_evolve", "goal": rest}
+        if sub == "job":
+            if not rest:
+                raise ValueError("Usage: cloud job <job_id>")
+            return "manage_skills", {"action": "cloud_job", "name": rest}
         if sub == "merge":
             m_parts = rest.split(maxsplit=1)
             if not m_parts:

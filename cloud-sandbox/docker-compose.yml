@@ -41,11 +41,16 @@ services:
     working_dir: /workspace
     volumes:
       - coder_workspaces:/workspace
+      - ./coder_worker.py:/app/coder_worker.py:ro
     environment:
       - GITHUB_TOKEN=${JARVIS_CLOUD_GITHUB_PAT:-}
       - JARVIS_ALLOWED_GITHUB_REPO=${JARVIS_ALLOWED_GITHUB_REPO:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - AIDER_MODEL=${AIDER_MODEL:-}
       - JARVIS_BRANCH_PREFIX=jarvis-cloud/
-    command: ["sh", "-c", "pip install --no-cache-dir aider-chat && tail -f /dev/null"]
+    command: ["sh", "-c", "apt-get update -qq && apt-get install -y -qq git >/dev/null && pip install --no-cache-dir -q aider-chat python-dotenv requests ddgs Pillow >/dev/null && python3 /app/coder_worker.py"]
     networks:
       - jarvis_internal
     restart: unless-stopped

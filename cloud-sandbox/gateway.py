@@ -21,6 +21,8 @@ import re
 import threading
 import time
 from typing import Any
+import urllib.error
+import urllib.request
 
 MIN_TOKEN_LEN = 32
 MIN_APPROVAL_TOKEN_LEN = 16
@@ -94,6 +96,39 @@ class GatewayState:
         return True, "ok"
 
 
+def _proxy_internal_json(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: float = 10.0,
+) -> tuple[int, dict[str, Any]] | None:
+    """Forward an authenticated request to an internal Docker container over the private bridge network."""
+    if not url:
+        return None
+    data = json.dumps(payload, ensure_ascii=True).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw else {"ok": True}
+            return resp.status, (parsed if isinstance(parsed, dict) else {"ok": True, "data": parsed})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {"ok": False, "error": str(exc)}
+        except json.JSONDecodeError:
+            parsed = {"ok": False, "error": raw[:200] or str(exc)}
+        return exc.code, parsed
+    except Exception:
+        return None
+
+
 def handle_gateway_request(
     state: GatewayState,
     *,
@@ -144,6 +179,17 @@ def handle_gateway_request(
         goal = str(payload.get("goal") or "").strip()
         if not goal:
             return 400, {"ok": False, "error": "Missing goal."}
+        if state.config.coder_url:
+            proxied = _proxy_internal_json(
+                "POST",
+                f"{state.config.coder_url.rstrip('/')}/propose",
+                {"repo": state.config.allowed_repo, "goal": goal},
+                timeout=8.0,
+            )
+            if proxied is not None:
+                code, p_body = proxied
+                p_body.setdefault("origin", "cloud")
+                return code, p_body
         slug = re.sub(r"[^a-z0-9]+", "_", goal.lower()).strip("_")[:32] or "task"
         return 202, {
             "ok": True,
@@ -152,6 +198,17 @@ def handle_gateway_request(
             "branch": f"jarvis-cloud/{slug}",
             "origin": "cloud",
         }
+
+    if path.startswith("/v1/coder/jobs/") and method == "GET":
+        job_id = path.split("/v1/coder/jobs/", 1)[1].strip("/")
+        if not job_id or not re.match(r"^[A-Za-z0-9_-]{4,40}$", job_id):
+            return 400, {"ok": False, "error": "Invalid job_id."}
+        if not state.config.coder_url:
+            return 503, {"ok": False, "error": "Cloud coder container is not configured."}
+        proxied = _proxy_internal_json("GET", f"{state.config.coder_url.rstrip('/')}/jobs/{job_id}", timeout=6.0)
+        if proxied is None:
+            return 503, {"ok": False, "error": "Cloud coder worker is still starting or unreachable."}
+        return proxied
 
     if path == "/v1/coder/merge" and method == "POST":
         repo = str(payload.get("repo") or state.config.allowed_repo).strip()
@@ -164,6 +221,15 @@ def handle_gateway_request(
         ok_tok, tok_msg = state.claim_approval_token(str(payload.get("approval_token") or ""))
         if not ok_tok:
             return 403, {"ok": False, "error": tok_msg}
+        if state.config.coder_url:
+            proxied = _proxy_internal_json(
+                "POST",
+                f"{state.config.coder_url.rstrip('/')}/merge",
+                {"repo": state.config.allowed_repo, "pr_id": int(pr_id)},
+                timeout=15.0,
+            )
+            if proxied is not None:
+                return proxied
         return 200, {
             "ok": True,
             "status": "merge_authorized",

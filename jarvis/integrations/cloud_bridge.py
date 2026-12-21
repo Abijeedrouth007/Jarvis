@@ -16,8 +16,12 @@ Design invariants:
 from __future__ import annotations
 
 import base64
+import http.client
+import json
 import os
 import re
+import socket
+import ssl
 import threading
 import time
 from typing import Any, Callable
@@ -41,8 +45,105 @@ _HEADER_SECRET_RE = re.compile(
 _MIN_CLOUD_TOKEN_LEN = 16
 _CIRCUIT_FAILURE_THRESHOLD = 2
 _CIRCUIT_COOLDOWN_SECS = 60.0
+_DOH_CACHE_TTL_SECS = 300.0
+_DOH_LOCK = threading.Lock()
+_DOH_CACHE: dict[str, tuple[str, float]] = {}
 
 HttpRequester = Callable[..., Any]
+
+
+def _resolve_host_via_doh(hostname: str, *, timeout: float = 3.0) -> str | None:
+    """Resolve an IPv4 address via Cloudflare/Google DNS-over-HTTPS when ISP DNS fails on *.app.github.dev."""
+    host = str(hostname or "").strip().lower()
+    if not host:
+        return None
+    now = time.monotonic()
+    with _DOH_LOCK:
+        cached = _DOH_CACHE.get(host)
+        if cached and cached[1] > now:
+            return cached[0]
+
+    for doh_url in (
+        f"https://1.1.1.1/dns-query?name={host}&type=A",
+        f"https://8.8.8.8/resolve?name={host}&type=A",
+    ):
+        try:
+            r = requests.get(
+                doh_url,
+                headers={"Accept": "application/dns-json"},
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                answers = r.json().get("Answer") or []
+                for ans in answers:
+                    if int(ans.get("type", 0)) == 1 and ans.get("data"):
+                        ip = str(ans["data"]).strip()
+                        socket.inet_aton(ip)
+                        with _DOH_LOCK:
+                            _DOH_CACHE[host] = (ip, now + _DOH_CACHE_TTL_SECS)
+                        return ip
+        except Exception:
+            continue
+    return None
+
+
+class _SimpleHttpResponse:
+    def __init__(self, status_code: int, headers: dict[str, str], raw_body: bytes) -> None:
+        self.status_code = status_code
+        self.headers = headers
+        self._raw_body = raw_body
+
+    def json(self) -> Any:
+        return json.loads(self._raw_body.decode("utf-8"))
+
+
+class _SNIHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects to a DoH-resolved IP while verifying TLS & SNI against the real hostname."""
+
+    def __init__(self, ip_address: str, real_hostname: str, port: int = 443, timeout: float = 8.0) -> None:
+        ctx = ssl.create_default_context()
+        super().__init__(ip_address, port=port, timeout=timeout, context=ctx)
+        self._real_hostname = real_hostname
+        self._connect_ip = ip_address
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._connect_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._real_hostname)
+
+
+def _https_request_via_doh_ip(
+    method: str,
+    full_url: str,
+    *,
+    headers: dict[str, str],
+    json_payload: dict[str, Any] | None,
+    timeout: float = 8.0,
+) -> _SimpleHttpResponse | None:
+    parsed = urlparse(full_url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    ip = _resolve_host_via_doh(parsed.hostname, timeout=min(3.0, timeout))
+    if not ip:
+        return None
+
+    req_path = parsed.path or "/"
+    if parsed.query:
+        req_path = f"{req_path}?{parsed.query}"
+    req_headers = dict(headers)
+    req_headers["Host"] = parsed.netloc
+    body_bytes = json.dumps(json_payload, ensure_ascii=True).encode("utf-8") if json_payload is not None else None
+    if body_bytes is not None:
+        req_headers["Content-Length"] = str(len(body_bytes))
+
+    conn = _SNIHTTPSConnection(ip, parsed.hostname, port=parsed.port or 443, timeout=timeout)
+    try:
+        conn.request(method, req_path, body=body_bytes, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read(2 * 1024 * 1024 + 1)
+        resp_headers = {k: v for k, v in resp.getheaders()}
+        return _SimpleHttpResponse(resp.status, resp_headers, raw)
+    finally:
+        conn.close()
 
 
 def scrub_cloud_text(text: str) -> str:
@@ -186,12 +287,38 @@ class CloudBridgeClient:
                 allow_redirects=False,
             )
         except Exception as exc:
-            self._record_failure()
-            return {
-                "ok": False,
-                "status": "unreachable",
-                "error": f"Cloud gateway unreachable: {scrub_cloud_text(str(exc))[:160]}",
-            }
+            err_str = str(exc)
+            # If local ISP DNS fails to resolve *.app.github.dev, retry once via TLS-verified DoH
+            if (
+                self._requester is requests.request
+                and ("NameResolutionError" in err_str or "getaddrinfo failed" in err_str)
+            ):
+                try:
+                    doh_resp = _https_request_via_doh_ip(
+                        method,
+                        f"{url}{path}",
+                        headers=headers,
+                        json_payload=safe_payload,
+                        timeout=float(read_timeout),
+                    )
+                    if doh_resp is not None:
+                        resp = doh_resp
+                    else:
+                        raise exc
+                except Exception as doh_exc:
+                    self._record_failure()
+                    return {
+                        "ok": False,
+                        "status": "unreachable",
+                        "error": f"Cloud gateway unreachable: {scrub_cloud_text(str(doh_exc))[:160]}",
+                    }
+            else:
+                self._record_failure()
+                return {
+                    "ok": False,
+                    "status": "unreachable",
+                    "error": f"Cloud gateway unreachable: {scrub_cloud_text(str(exc))[:160]}",
+                }
 
         status_code = int(getattr(resp, "status_code", 0) or 0)
         ctype = str((getattr(resp, "headers", {}) or {}).get("Content-Type") or "").lower()
@@ -251,6 +378,13 @@ class CloudBridgeClient:
         if repo:
             body["repo"] = repo
         return self._call_json("POST", "/v1/coder/propose", body, read_timeout=10.0)
+
+    def cloud_coder_job(self, job_id: str) -> dict[str, Any]:
+        """Poll status of an asynchronous cloud Aider coding job (PR URL + test scorecard)."""
+        jid = str(job_id or "").strip()
+        if not jid or not re.match(r"^[A-Za-z0-9_-]{4,40}$", jid):
+            return {"ok": False, "status": "invalid", "error": "Invalid cloud job ID."}
+        return self._call_json("GET", f"/v1/coder/jobs/{jid}", read_timeout=6.0)
 
     def cloud_coder_merge(
         self,
